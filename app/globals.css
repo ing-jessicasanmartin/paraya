@@ -1,7 +1,159 @@
 @import "tailwindcss";
+  :root {
+  --ink:#192a34;
+  --muted:#73828a;
+  --line:#e8eceb;
+  --green:#1f9c72;
+  --green-dark:#167c5b;
+  --mint:#e9f6f0;
+  --paper:#fff;
+  --bg:#f6f8f6;
+  --orange:#f3a44b;
+  --navy:#17384a
+}
+.player-name-input {
+  flex:1;
+  min-width:0;
+  border:0;
+  background:transparent;
+  outline:0;
+  color:var(--ink);
+  font:600 13px 'DM Sans';
+  padding:4px
+}
+.player-name-input:focus {
+  box-shadow:0 0 0 2px #e7f5ed;
+  border-radius:5px
+}
+.total-label {
+  display:block;
+  margin-top:20px;
+  padding-top:15px;
+  border-top:1px solid var(--line)
+}
+@media(max-width:900px) {
+  .layout {
+  grid-template-columns:minmax(0,1fr) 270px;
+  gap:25px;
+  padding:38px 22px
+}
+.letter-grid {
+  grid-template-columns:repeat(9,1fr)
+}
 
-:root{--ink:#192a34;--muted:#73828a;--line:#e8eceb;--green:#1f9c72;--green-dark:#167c5b;--mint:#e9f6f0;--paper:#fff;--bg:#f6f8f6;--orange:#f3a44b;--navy:#17384a}
-.player-name-input{flex:1;min-width:0;border:0;background:transparent;outline:0;color:var(--ink);font:600 13px 'DM Sans';padding:4px}.player-name-input:focus{box-shadow:0 0 0 2px #e7f5ed;border-radius:5px}.total-label{display:block;margin-top:20px;padding-top:15px;border-top:1px solid var(--line)}
-@media(max-width:900px){.layout{grid-template-columns:minmax(0,1fr) 270px;gap:25px;padding:38px 22px}.letter-grid{grid-template-columns:repeat(9,1fr)}}
-@media(max-width:700px){.topbar{height:60px;padding:0 17px}.brand{font-size:18px}.layout{display:block;padding:28px 16px 54px;max-width:560px}.hero{padding:17px 0 20px}.hero h1{font-size:43px}.room-banner{gap:9px;padding:12px}.room-icon{width:34px;height:34px}.room-copy strong{font-size:12px}.room-copy span,.pin-block span{font-size:7px}.pin-block{padding-left:10px}.pin-block strong{font-size:14px}.share-button{padding:9px}.share-button span{display:none}.card{padding:18px 16px}.section-head h2{font-size:18px}.setting-grid{gap:14px}.letter-grid{grid-template-columns:repeat(7,1fr)}.side-column{display:none}.category-grid{gap:6px}.category-chip{font-size:9px;padding:7px 8px}.game-heading h1{font-size:39px}.letter-card{width:75px;height:82px}.answer-row{grid-template-columns:19px minmax(85px,112px) 1fr;gap:6px;padding:7px}.answer-name{font-size:10px}.answer-row input{font-size:10px;padding:0 6px}.top-right{font-size:0}.top-right .online-dot{margin-right:2px}.avatar{margin-left:7px}.room-banner .pin-block{margin-left:auto}}
-@media(max-width:380px){.setting-grid{grid-template-columns:1fr}.answer-row{grid-template-columns:18px 86px 1fr}.room-copy{max-width:118px}.room-icon{display:none}}
+}
+@media(max-width:700px) {
+  .topbar {
+  height:60px;
+  padding:0 17px
+}
+.brand {
+  font-size:18px
+}
+.layout {
+  display:block;
+  padding:28px 16px 54px;
+  max-width:560px
+}
+.hero {
+  padding:17px 0 20px
+}
+.hero h1 {
+  font-size:43px
+}
+.room-banner {
+  gap:9px;
+  padding:12px
+}
+.room-icon {
+  width:34px;
+  height:34px
+}
+.room-copy strong {
+  font-size:12px
+}
+.room-copy span,.pin-block span {
+  font-size:7px
+}
+.pin-block {
+  padding-left:10px
+}
+.pin-block strong {
+  font-size:14px
+}
+.share-button {
+  padding:9px
+}
+.share-button span {
+  display:none
+}
+.card {
+  padding:18px 16px
+}
+.section-head h2 {
+  font-size:18px
+}
+.setting-grid {
+  gap:14px
+}
+.letter-grid {
+  grid-template-columns:repeat(7,1fr)
+}
+.side-column {
+  display:none
+}
+.category-grid {
+  gap:6px
+}
+.category-chip {
+  font-size:9px;
+  padding:7px 8px
+}
+.game-heading h1 {
+  font-size:39px
+}
+.letter-card {
+  width:75px;
+  height:82px
+}
+.answer-row {
+  grid-template-columns:19px minmax(85px,112px) 1fr;
+  gap:6px;
+  padding:7px
+}
+.answer-name {
+  font-size:10px
+}
+.answer-row input {
+  font-size:10px;
+  padding:0 6px
+}
+.top-right {
+  font-size:0
+}
+.top-right .online-dot {
+  margin-right:2px
+}
+.avatar {
+  margin-left:7px
+}
+.room-banner .pin-block {
+  margin-left:auto
+}
+
+}
+@media(max-width:380px) {
+  .setting-grid {
+  grid-template-columns:1fr
+}
+.answer-row {
+  grid-template-columns:18px 86px 1fr
+}
+.room-copy {
+  max-width:118px
+}
+.room-icon {
+  display:none
+}
+
+}
