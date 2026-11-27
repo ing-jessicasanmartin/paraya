@@ -9,7 +9,7 @@ type Category = { id: string; name: string; suggested?: boolean };
 type Player = { id: string; name: string; isHost: boolean; userId: string };
 type AnswerState = "approved" | "vetoed" | "duplicate";
 type Round = { letter: string; answers: Record<string, Record<string, string>>; decisions: Record<string, AnswerState> };
-type Phase = "entry" | "lobby" | "spinning" | "playing" | "stop-reveal" | "review" | "results" | "podium";
+type Phase = "entry" | "lobby" | "countdown" | "spinning" | "playing" | "stop-reveal" | "review" | "results" | "podium";
 type RoomSession = { id: string; pin: string; host_user_id: string; room_name: string; game_state: Record<string, unknown> };
 
 const DEFAULTS: Category[] = [
@@ -87,6 +87,8 @@ export default function Home() {
   const [shareLink, setShareLink] = useState("");
   const [inviteCopied, setInviteCopied] = useState(false);
   const [spinningLetters, setSpinningLetters] = useState<string[]>([]);
+  const [spinStartAt, setSpinStartAt] = useState(0);
+  const [countdownSeconds, setCountdownSeconds] = useState(5);
   const [pendingLetter, setPendingLetter] = useState("");
   const [pendingRoundKind, setPendingRoundKind] = useState<"new" | "next">("new");
   const [spinInMotion, setSpinInMotion] = useState(false);
@@ -106,8 +108,10 @@ export default function Home() {
     roundNumber,
     pendingLetter,
     pendingRoundKind,
+    spinningLetters,
+    spinStartAt,
     rounds: rounds.map((round) => ({ letter: round.letter, decisions: round.decisions })),
-  }), [phase, selectedCategories, customCategories, letters, roundCount, mode, duration, roundNumber, pendingLetter, pendingRoundKind, rounds]);
+  }), [phase, selectedCategories, customCategories, letters, roundCount, mode, duration, roundNumber, pendingLetter, pendingRoundKind, spinningLetters, spinStartAt, rounds]);
 
   async function loadRoom(roomId: string, currentPlayerId: string) {
     if (!supabase) return;
@@ -173,7 +177,9 @@ export default function Home() {
     const nextRoundNumber = typeof remote.roundNumber === "number" ? remote.roundNumber : 1;
     const nextPendingLetter = typeof remote.pendingLetter === "string" ? remote.pendingLetter : "";
     const nextRoundKind = remote.pendingRoundKind === "next" ? "next" : "new";
-    const nextState = { phase: remotePhase, selectedCategories: nextSelected, customCategories: nextCustom, letters: nextLetters, roundCount: nextRoundCount, mode: nextMode, duration: nextDuration, roundNumber: nextRoundNumber, pendingLetter: nextPendingLetter, pendingRoundKind: nextRoundKind, rounds: loadedRounds.map((round) => ({ letter: round.letter, decisions: round.decisions })) };
+    const nextSpinLetters = Array.isArray(remote.spinningLetters) ? remote.spinningLetters as string[] : [];
+    const nextSpinStartAt = typeof remote.spinStartAt === "number" ? remote.spinStartAt : 0;
+    const nextState = { phase: remotePhase, selectedCategories: nextSelected, customCategories: nextCustom, letters: nextLetters, roundCount: nextRoundCount, mode: nextMode, duration: nextDuration, roundNumber: nextRoundNumber, pendingLetter: nextPendingLetter, pendingRoundKind: nextRoundKind, spinningLetters: nextSpinLetters, spinStartAt: nextSpinStartAt, rounds: loadedRounds.map((round) => ({ letter: round.letter, decisions: round.decisions })) };
 
     persistedState.current = JSON.stringify(nextState);
     setActiveRoom(room);
@@ -192,9 +198,10 @@ export default function Home() {
     setRoundNumber(nextRoundNumber);
     setPendingLetter(nextPendingLetter);
     setPendingRoundKind(nextRoundKind);
+    setSpinningLetters(nextSpinLetters.length ? nextSpinLetters : nextPendingLetter ? [...Array.from({ length: 28 }, () => nextLetters[Math.floor(Math.random() * nextLetters.length)] || nextPendingLetter), nextPendingLetter] : []);
+    setSpinStartAt(nextSpinStartAt);
     setRounds(loadedRounds);
     setSeconds(nextDuration);
-    setSpinningLetters(nextPendingLetter ? [...Array.from({ length: 28 }, () => nextLetters[Math.floor(Math.random() * nextLetters.length)] || nextPendingLetter), nextPendingLetter] : []);
     setPhase(remotePhase);
     setConnectionError("");
     window.localStorage.setItem("paraya-room-session", JSON.stringify({ roomId, playerId: self.id }));
@@ -298,9 +305,28 @@ export default function Home() {
         const { data } = await client.from("game_players").select("id,user_id,display_name,is_host").eq("room_id", activeRoom.id).order("joined_at");
         if (data) setPlayers(data.map((item) => ({ id: item.id, userId: item.user_id, name: item.display_name, isHost: item.is_host })));
       })
+      .on("postgres_changes", { event: "*", schema: "public", table: "game_answers", filter: `room_id=eq.${activeRoom.id}` }, async () => {
+        const { data } = await client.from("game_answers").select("player_id,category_id,answer,decision").eq("room_id", activeRoom.id).eq("round_number", roundNumber);
+        if (!data) return;
+        setRounds((all) => all.map((round, index) => {
+          if (index !== roundNumber - 1) return round;
+          const answers: Round["answers"] = {};
+          const decisions: Round["decisions"] = { ...round.decisions };
+          for (const row of data) {
+            answers[row.player_id] ??= {};
+            answers[row.player_id][row.category_id] = row.answer;
+            decisions[`${row.player_id}:${row.category_id}`] = row.decision as AnswerState;
+          }
+          return { ...round, answers: { ...round.answers, ...answers }, decisions };
+        }));
+      })
       .subscribe();
     return () => { void client.removeChannel(channel); };
-  }, [activeRoom?.id, playerId]);
+  }, [activeRoom?.id, playerId, roundNumber]);
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [phase, activeRoom?.id]);
 
   useEffect(() => {
     const client = supabase;
@@ -316,6 +342,29 @@ export default function Home() {
   }, [activeRoom?.id, isHost, phase, roomName, sharedGameState]);
 
   useEffect(() => () => { for (const timer of answerTimers.current.values()) window.clearTimeout(timer); }, []);
+
+  useEffect(() => {
+    if (phase !== "countdown" || !spinStartAt) return;
+    const updateCountdown = () => {
+      const remaining = spinStartAt - Date.now();
+      if (remaining <= 0) {
+        setCountdownSeconds(0);
+        setPhase("spinning");
+        return;
+      }
+      setCountdownSeconds(Math.min(5, Math.ceil(remaining / 1000)));
+    };
+    updateCountdown();
+    const interval = window.setInterval(updateCountdown, 100);
+    const startTimer = window.setTimeout(() => {
+      setCountdownSeconds(0);
+      setPhase("spinning");
+    }, Math.max(0, spinStartAt - Date.now()));
+    return () => {
+      window.clearInterval(interval);
+      window.clearTimeout(startTimer);
+    };
+  }, [phase, spinStartAt]);
 
   useEffect(() => {
     if (phase !== "spinning" || !pendingLetter) return;
@@ -410,14 +459,17 @@ export default function Home() {
     setCustomCategories((v) => [...v, category]); setSelectedCategories((v) => [...v, category.id]); setCustomName("");
   }
   function spinForRound(kind: "new" | "next") {
+    if (!isHost) return;
     const letter = letters[Math.floor(Math.random() * letters.length)];
     const reel = Array.from({ length: 28 }, () => letters[Math.floor(Math.random() * letters.length)]);
     reel.push(letter);
     setSpinningLetters(reel);
     setPendingLetter(letter);
     setPendingRoundKind(kind);
+    setCountdownSeconds(5);
+    setSpinStartAt(Date.now() + 5200);
     setSpinInMotion(false);
-    setPhase("spinning");
+    setPhase("countdown");
   }
   function startGame() {
     if (!isHost) return;
@@ -552,7 +604,7 @@ export default function Home() {
           </section> : <section className="card guest-waiting"><span className="step-label">ESTÁS EN LA SALA</span><h2>Esperando al anfitrión</h2><p>El anfitrión elegirá las categorías y las letras. La partida aparecerá aquí cuando empiece.</p></section>}
           {isHost ? <div className="lobby-actions"><button className="cancel-room-button" onClick={() => void cancelRoom()} disabled={cancelBusy}>{cancelBusy ? "Cancelando…" : "Cancelar sala"}</button><button className="primary-button start-button" onClick={startGame}>Empezar partida</button></div> : <p className="privacy-note">Estás conectado. Espera a que el anfitrión inicie la partida.</p>}
         </> : <>
-          {phase !== "podium" && <div className="game-heading"><div><span className="step-label">{phase === "playing" ? "EN JUEGO" : phase === "review" ? "REVISIÓN DEL ANFITRIÓN" : "RESULTADOS"} · RONDA {roundNumber} DE {roundCount}</span><h1>{phase === "playing" ? <>¡Piensa rápido,<br /><em>la letra es...</em></> : phase === "review" ? <>Revisemos<br /><em>las respuestas.</em></> : <>¡Buena partida,<br /><em>equipo!</em></>}</h1></div><div className="letter-card"><span>LETRA</span><strong>{currentRound?.letter}</strong></div></div>}
+          {phase !== "podium" && phase !== "countdown" && <div className="game-heading"><div><span className="step-label">{phase === "playing" ? "EN JUEGO" : phase === "review" ? "REVISIÓN DE RESPUESTAS" : "RESULTADOS"} · RONDA {roundNumber} DE {roundCount}</span><h1>{phase === "playing" ? <>¡Piensa rápido,<br /><em>la letra es...</em></> : phase === "review" ? <>Revisemos<br /><em>las respuestas.</em></> : <>¡Buena partida,<br /><em>equipo!</em></>}</h1></div><div className="letter-card"><span>LETRA</span><strong>{currentRound?.letter}</strong></div></div>}
           {phase === "playing" && <section className="card game-card">
             <div className="play-toolbar">
               <div><span className="field-label">Respondiendo como</span><strong className="active-player-name">{players.find((player) => player.id === playerId)?.name}</strong></div>
@@ -565,12 +617,12 @@ export default function Home() {
             <div className="answer-list">{activeCategories.map((cat, i) => <label className="answer-row" key={cat.id}><span className="answer-index">{String(i + 1).padStart(2, "0")}</span><span className="answer-name">{cat.name}</span><input disabled={stoppingRound} value={currentRound?.answers[playerId]?.[cat.id] ?? ""} onChange={(e) => updateAnswer(playerId, cat.id, e.target.value)} placeholder={`Una palabra con ${currentRound?.letter}...`} autoComplete="off" /></label>)}</div>
             <button className="stop-button" onClick={stopRound} disabled={stoppingRound}>{stoppingRound ? "Guardando respuestas…" : "✋ ¡STOP!"}</button><p className="stop-hint">Cuando termines todas tus respuestas, detén la ronda.</p>
           </section>}
-          {phase === "review" && (isHost ? <section className="card review-card">
+          {phase === "review" && <section className="card review-card">
             <div className="review-top">
-              <div><span className="step-label">VALIDACIÓN</span><h2>Revisa cada respuesta</h2></div>
-              <div className="review-visual"><Image src="/personaje-paraya.png" alt="Personaje ParaYA acompañando la revisión" width={700} height={923} priority className="review-mascot" /><span className="host-pill">SOLO ANFITRIÓN</span></div>
+              <div><span className="step-label">VALIDACIÓN</span><h2>{isHost ? "Revisa cada respuesta" : "Respuestas de la ronda"}</h2></div>
+              <div className="review-visual"><Image src="/personaje-paraya.png" alt="Personaje ParaYA acompañando la revisión" width={700} height={923} priority className="review-mascot" /><span className="host-pill">{isHost ? "SOLO ANFITRIÓN" : "EN REVISIÓN"}</span></div>
             </div>
-            <p className="hint">Aprueba, veta o marca como duplicada cada respuesta. Las tildes y la Ñ se conservan al comparar.</p>
+            <p className="hint">{isHost ? "Aprueba, veta o marca como duplicada cada respuesta. Las tildes y la Ñ se conservan al comparar." : "El anfitrión está revisando las respuestas. Los puntajes aparecerán cuando termine."}</p>
             {activeCategories.map((cat) => <div className="review-category" key={cat.id}>
               <h3>{cat.name}</h3>
               {players.map((p) => {
@@ -579,12 +631,12 @@ export default function Home() {
                 const status = decision === "duplicate" ? "Duplicada" : decision === "vetoed" ? "Vetada" : "Aprobada";
                 return <div className={`review-answer ${decision}`} key={p.id}>
                   <div><strong>{value || "Sin respuesta"}</strong><small>{p.name} · {status}</small></div>
-                  {value && <div className="decision-buttons"><button title="Aprobar" onClick={() => setDecision(p.id, cat.id, "approved")}>✓</button><button title="Marcar duplicada" onClick={() => setDecision(p.id, cat.id, "duplicate")}>≋</button><button title="Vetar" onClick={() => setDecision(p.id, cat.id, "vetoed")}>×</button></div>}
+                  {isHost && value && <div className="decision-buttons"><button title="Aprobar" onClick={() => setDecision(p.id, cat.id, "approved")}>✓</button><button title="Marcar duplicada" onClick={() => setDecision(p.id, cat.id, "duplicate")}>≋</button><button title="Vetar" onClick={() => setDecision(p.id, cat.id, "vetoed")}>×</button></div>}
                 </div>;
               })}
             </div>)}
-            <button className="primary-button" onClick={() => setPhase("results")}>Terminar revisión <span>→</span></button>
-          </section> : <section className="card guest-waiting"><span className="step-label">VALIDACIÓN</span><h2>El anfitrión revisa las respuestas</h2><p>Los puntajes aparecerán en cuanto termine la revisión.</p></section>)}
+            {isHost ? <button className="primary-button" onClick={() => setPhase("results")}>Terminar revisión <span>→</span></button> : <p className="privacy-note review-waiting-note">Esperando a que el anfitrión termine la revisión.</p>}
+          </section>}
           {phase === "results" && <section className="card results-card">
             <div className="results-heading">
               <div><span className="step-label">RONDA {roundNumber}</span><h2>Clasificación de la ronda</h2></div>
@@ -618,6 +670,9 @@ export default function Home() {
       </section>
       <aside className="side-column"><section className="side-card side-how"><span className="step-label">¿CÓMO SE JUEGA?</span><h3>Las reglas<br />son simples.</h3><div className="how-row"><span>1</span><p>Sale una letra al azar.</p></div><div className="how-row"><span>2</span><p>Completa cada categoría.</p></div><div className="how-row"><span>3</span><p>Di STOP y validen juntos.</p></div><div className="points-box"><strong>200</strong><div><b>puntos</b><small>Si eres el único que respondió.</small></div></div><div className="points-box"><strong>100</strong><div><b>puntos</b><small>Respuesta única entre varios.</small></div></div><div className="points-box"><strong>50</strong><div><b>puntos</b><small>Respuesta duplicada aprobada.</small></div></div></section><section className="side-card side-note"><div><strong>Un espacio seguro<br />para jugar bonito.</strong><p>Las respuestas se revisan entre todos y el anfitrión cuida que las reglas sean justas.</p><small className="room-capacity-note">Máximo 20 jugadores por sala.</small></div></section><div className="footer-links"><span>Hecho para jugar juntos.</span><a href="#">Ayuda</a><a href="#">Privacidad</a></div></aside>
     </div>
+    {phase === "countdown" && <div className="countdown-overlay" role="timer" aria-live="off" aria-label={`La partida comienza en ${countdownSeconds}`}>
+      <div className="countdown-panel"><Image src="/personaje-paraya.png" alt="Personaje ParaYA listo para iniciar la partida" width={700} height={923} className="countdown-mascot" /><span className="spin-kicker">LA PARTIDA COMIENZA EN</span><strong className="countdown-number" key={countdownSeconds}>{countdownSeconds}</strong><span className="countdown-caption">¡Prepárense para el sorteo de letra!</span></div>
+    </div>}
     {phase === "spinning" && <div className="spin-overlay" role="dialog" aria-modal="true" aria-labelledby="spin-title">
       <div className="spin-panel">
         <span className="spin-kicker">SORTEO DE LETRA</span>
