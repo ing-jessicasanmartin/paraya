@@ -1,28 +1,19 @@
 # ParaYA — Stop con amigos
 
-Aplicación inicial de Stop construida con Next.js, TypeScript y Tailwind CSS.
+Aplicación responsive para jugar Stop con amigos en salas compartidas, con PIN y sincronización en tiempo real mediante Supabase.
 
-## Estado actual
+## Configuración de Supabase
 
-Esta entrega es una **demo local en un solo navegador**. Permite configurar categorías y letras, jugar rondas, revisar respuestas y ver puntajes. Para simular participantes, usa el selector de jugador y agrega nombres desde la sala.
+1. El archivo local `.env.local` usa el Project URL y la publishable key de Supabase. Está excluido de Git; no añadas una `service_role` ni claves secretas al navegador.
+2. En Supabase, activa **Anonymous Sign-Ins** en Authentication → Sign In / Providers.
+3. Abre **SQL Editor**, pega el contenido de `supabase/schema.sql` y ejecútalo para crear las tablas, permisos RLS, funciones RPC y suscripciones Realtime. Para cambios posteriores de la base de datos, aplica los scripts de `supabase/migrations` en orden.
+4. En PowerShell, desde la carpeta del proyecto, ejecuta `npm run dev` y abre <http://localhost:3001>.
 
-Todavía no hay salas en internet, enlaces de invitación funcionales, persistencia ni control de permisos en servidor. El PIN `DEMO` es ilustrativo. No uses esta versión para compartir datos privados ni para afirmar que las salas están protegidas. Los datos solo viven en el estado de la pestaña y se pierden al recargar.
+El anfitrión crea una sala con su nombre. Sus amigos escriben sus nombres y el PIN para unirse desde sus navegadores. La configuración y los cambios de fase se comparten mediante Realtime; cada jugador solo puede guardar sus propias respuestas y la revisión queda habilitada al detener la ronda.
 
-## Requisitos
+Para jugar desde otros dispositivos o redes, publica también la web en una dirección HTTPS pública y configura allí las mismas variables de entorno. `localhost` solo funciona en la computadora que ejecuta Next.js. En el plan gratuito, los proyectos de Supabase pueden pausarse tras una semana de inactividad.
+
+## Requisitos locales
 
 - Node.js 20.9 o posterior.
 - npm.
-
-## Iniciar en Windows
-
-1. Abre PowerShell en esta carpeta.
-2. Cuando se autorice la instalación de dependencias, ejecuta `npm install`.
-3. Ejecuta `npm run dev`.
-4. Abre <http://localhost:3000> en el navegador.
-5. Para detener el servidor, vuelve a PowerShell y presiona `Ctrl+C`.
-
-La demo no se puede probar en varios dispositivos como una misma partida hasta integrar y configurar un servicio de tiempo real.
-
-## Servicios externos
-
-No se ha creado ninguna cuenta ni se ha conectado ningún servicio externo. Antes de dar ese paso, se debe elegir un proveedor y definir qué datos se guardan y por cuánto tiempo.

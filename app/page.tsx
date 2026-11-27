@@ -1,12 +1,16 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import Image from "next/image";
+import { QRCodeSVG } from "qrcode.react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { supabase } from "../lib/supabase";
 
 type Category = { id: string; name: string; suggested?: boolean };
-type Player = { id: string; name: string };
+type Player = { id: string; name: string; isHost: boolean; userId: string };
 type AnswerState = "approved" | "vetoed" | "duplicate";
 type Round = { letter: string; answers: Record<string, Record<string, string>>; decisions: Record<string, AnswerState> };
-type Phase = "lobby" | "playing" | "review" | "results";
+type Phase = "entry" | "lobby" | "spinning" | "playing" | "stop-reveal" | "review" | "results" | "podium";
+type RoomSession = { id: string; pin: string; host_user_id: string; room_name: string; game_state: Record<string, unknown> };
 
 const DEFAULTS: Category[] = [
   { id: "name", name: "Nombre" }, { id: "surname", name: "Apellido" },
@@ -21,47 +25,379 @@ const SUGGESTIONS: Category[] = [
   { id: "food", name: "Comida", suggested: true }, { id: "brand", name: "Marca comercial", suggested: true },
 ];
 const ALPHABET = "ABCDEFGHIJKLMNÑOPQRSTUVWXYZ".split("");
-const initialRoom = "DEMO";
+const DEFAULT_LETTERS = "ABCDEFIJLMNOPRSTVYZ".split("");
 const uid = () => Math.random().toString(36).slice(2, 9);
 const normalize = (value: string) => value.trim().toLocaleLowerCase("es");
 
+function prepareReviewRound(round: Round, players: Player[], categories: Category[]): Round {
+  const counts = new Map<string, number>();
+  for (const category of categories) {
+    for (const player of players) {
+      const answer = round.answers[player.id]?.[category.id]?.trim() ?? "";
+      if (answer) {
+        const normalized = normalize(answer);
+        counts.set(`${category.id}:${normalized}`, (counts.get(`${category.id}:${normalized}`) ?? 0) + 1);
+      }
+    }
+  }
+
+  const decisions: Record<string, AnswerState> = {};
+  for (const category of categories) {
+    for (const player of players) {
+      const answer = round.answers[player.id]?.[category.id]?.trim() ?? "";
+      const key = `${player.id}:${category.id}`;
+      if (!answer) decisions[key] = "vetoed";
+      else if ((counts.get(`${category.id}:${normalize(answer)}`) ?? 0) > 1) decisions[key] = "duplicate";
+      else decisions[key] = "approved";
+    }
+  }
+  return { ...round, decisions };
+}
+
 export default function Home() {
-  const [phase, setPhase] = useState<Phase>("lobby");
+  const [phase, setPhase] = useState<Phase>("entry");
   const [roomName, setRoomName] = useState("La sala de los amigos");
-  const [players, setPlayers] = useState<Player[]>([{ id: "host", name: "Tú" }, { id: "guest", name: "Amiga" }]);
-  const [newPlayer, setNewPlayer] = useState("");
+  const [players, setPlayers] = useState<Player[]>([]);
+  const [playerName, setPlayerName] = useState("");
+  const [joinPin, setJoinPin] = useState("");
+  const [entryMode, setEntryMode] = useState<"create" | "join">("create");
+  const [activeRoom, setActiveRoom] = useState<RoomSession | null>(null);
+  const [playerId, setPlayerId] = useState("");
+  const [isHost, setIsHost] = useState(false);
+  const [connectionBusy, setConnectionBusy] = useState(false);
+  const [connectionError, setConnectionError] = useState("");
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [stoppingRound, setStoppingRound] = useState(false);
   const [selectedCategories, setSelectedCategories] = useState<string[]>(DEFAULTS.map((c) => c.id));
   const [customCategories, setCustomCategories] = useState<Category[]>([]);
   const [customName, setCustomName] = useState("");
-  const [letters, setLetters] = useState<string[]>(ALPHABET);
+  const [letters, setLetters] = useState<string[]>(DEFAULT_LETTERS);
   const [roundCount, setRoundCount] = useState(5);
   const [mode, setMode] = useState<"manual" | "automatic">("manual");
   const [duration, setDuration] = useState(90);
+  const [durationDraft, setDurationDraft] = useState("90");
   const [roundNumber, setRoundNumber] = useState(1);
   const [rounds, setRounds] = useState<Round[]>([]);
-  const [activePlayer, setActivePlayer] = useState("host");
   const [seconds, setSeconds] = useState(90);
   const [toast, setToast] = useState("");
+  const [invitePromptOpen, setInvitePromptOpen] = useState(false);
+  const [guestWaitingDismissed, setGuestWaitingDismissed] = useState(false);
+  const [roomCancelledNotice, setRoomCancelledNotice] = useState(false);
+  const [shareDialogOpen, setShareDialogOpen] = useState(false);
+  const [shareLink, setShareLink] = useState("");
+  const [inviteCopied, setInviteCopied] = useState(false);
+  const [spinningLetters, setSpinningLetters] = useState<string[]>([]);
+  const [pendingLetter, setPendingLetter] = useState("");
+  const [pendingRoundKind, setPendingRoundKind] = useState<"new" | "next">("new");
+  const [spinInMotion, setSpinInMotion] = useState(false);
+  const [spinSettled, setSpinSettled] = useState(false);
+  const persistedState = useRef("");
+  const answerTimers = useRef(new Map<string, number>());
   const activeCategories = useMemo(() => [...DEFAULTS, ...SUGGESTIONS, ...customCategories].filter((c) => selectedCategories.includes(c.id)), [selectedCategories, customCategories]);
   const currentRound = rounds[rounds.length - 1];
+  const sharedGameState = useMemo(() => ({
+    phase,
+    selectedCategories,
+    customCategories,
+    letters,
+    roundCount,
+    mode,
+    duration,
+    roundNumber,
+    pendingLetter,
+    pendingRoundKind,
+    rounds: rounds.map((round) => ({ letter: round.letter, decisions: round.decisions })),
+  }), [phase, selectedCategories, customCategories, letters, roundCount, mode, duration, roundNumber, pendingLetter, pendingRoundKind, rounds]);
+
+  async function loadRoom(roomId: string, currentPlayerId: string) {
+    if (!supabase) return;
+    const [{ data: roomData, error: roomError }, { data: playerRows, error: playersError }] = await Promise.all([
+      supabase.from("game_rooms").select("*").eq("id", roomId).single(),
+      supabase.from("game_players").select("id,user_id,display_name,is_host").eq("room_id", roomId).order("joined_at"),
+    ]);
+    if (roomError || playersError || !roomData || !playerRows) {
+      setConnectionError(roomError?.message || playersError?.message || "No pudimos cargar la sala.");
+      return;
+    }
+    const room = roomData as unknown as RoomSession;
+    if (room.game_state?.phase === "cancelled") {
+      window.localStorage.removeItem("paraya-room-session");
+      const currentPlayer = playerRows.find((item) => item.id === currentPlayerId);
+      if (currentPlayer && !currentPlayer.is_host) {
+        setActiveRoom(room);
+        setPlayerId(currentPlayer.id);
+        setIsHost(false);
+        setPlayerName(currentPlayer.display_name);
+        setRoomName(room.room_name);
+        setGuestWaitingDismissed(true);
+        setPhase("lobby");
+        setRoomCancelledNotice(true);
+      } else {
+        setActiveRoom(null);
+        setPlayerId("");
+        setIsHost(false);
+        setPlayers([]);
+        setRounds([]);
+        setJoinPin("");
+        setEntryMode("create");
+        setPhase("entry");
+      }
+      return;
+    }
+    const roster: Player[] = playerRows.map((item) => ({ id: item.id, userId: item.user_id, name: item.display_name, isHost: item.is_host }));
+    const self = roster.find((item) => item.id === currentPlayerId);
+    if (!self) {
+      setConnectionError("Tu jugador ya no pertenece a esta sala.");
+      return;
+    }
+
+    const remote = room.game_state ?? {};
+    const remotePhase = (remote.phase as Phase) || "lobby";
+    const baseRounds = Array.isArray(remote.rounds) ? remote.rounds as Array<{ letter: string; decisions?: Record<string, AnswerState> }> : [];
+    const loadedRounds: Round[] = baseRounds.map((round) => ({ letter: round.letter, answers: {}, decisions: round.decisions ?? {} }));
+    const { data: answerRows } = await supabase.from("game_answers").select("round_number,player_id,category_id,answer,decision").eq("room_id", roomId);
+    for (const answer of answerRows ?? []) {
+      const round = loadedRounds[answer.round_number - 1];
+      if (!round) continue;
+      round.answers[answer.player_id] ??= {};
+      round.answers[answer.player_id][answer.category_id] = answer.answer;
+      round.decisions[`${answer.player_id}:${answer.category_id}`] = answer.decision as AnswerState;
+    }
+
+    const nextSelected = Array.isArray(remote.selectedCategories) ? remote.selectedCategories as string[] : DEFAULTS.map((category) => category.id);
+    const nextCustom = Array.isArray(remote.customCategories) ? remote.customCategories as Category[] : [];
+    const nextLetters = Array.isArray(remote.letters) ? remote.letters as string[] : DEFAULT_LETTERS;
+    const nextRoundCount = typeof remote.roundCount === "number" ? remote.roundCount : 5;
+    const nextMode = remote.mode === "automatic" ? "automatic" : "manual";
+    const nextDuration = typeof remote.duration === "number" ? remote.duration : 90;
+    const nextRoundNumber = typeof remote.roundNumber === "number" ? remote.roundNumber : 1;
+    const nextPendingLetter = typeof remote.pendingLetter === "string" ? remote.pendingLetter : "";
+    const nextRoundKind = remote.pendingRoundKind === "next" ? "next" : "new";
+    const nextState = { phase: remotePhase, selectedCategories: nextSelected, customCategories: nextCustom, letters: nextLetters, roundCount: nextRoundCount, mode: nextMode, duration: nextDuration, roundNumber: nextRoundNumber, pendingLetter: nextPendingLetter, pendingRoundKind: nextRoundKind, rounds: loadedRounds.map((round) => ({ letter: round.letter, decisions: round.decisions })) };
+
+    persistedState.current = JSON.stringify(nextState);
+    setActiveRoom(room);
+    setPlayerId(self.id);
+    setIsHost(self.isHost);
+    setPlayerName(self.name);
+    setPlayers(roster);
+    setRoomName(room.room_name);
+    setSelectedCategories(nextSelected);
+    setCustomCategories(nextCustom);
+    setLetters(nextLetters);
+    setRoundCount(nextRoundCount);
+    setMode(nextMode);
+    setDuration(nextDuration);
+    setDurationDraft(String(nextDuration));
+    setRoundNumber(nextRoundNumber);
+    setPendingLetter(nextPendingLetter);
+    setPendingRoundKind(nextRoundKind);
+    setRounds(loadedRounds);
+    setSeconds(nextDuration);
+    setSpinningLetters(nextPendingLetter ? [...Array.from({ length: 28 }, () => nextLetters[Math.floor(Math.random() * nextLetters.length)] || nextPendingLetter), nextPendingLetter] : []);
+    setPhase(remotePhase);
+    setConnectionError("");
+    window.localStorage.setItem("paraya-room-session", JSON.stringify({ roomId, playerId: self.id }));
+  }
+
+  async function ensureAnonymousUser() {
+    if (!supabase) throw new Error("Falta configurar Supabase. Revisa las variables de entorno.");
+    const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+    if (sessionError) throw sessionError;
+    if (sessionData.session?.user) return sessionData.session.user.id;
+    const { data, error } = await supabase.auth.signInAnonymously();
+    if (error) throw error;
+    if (!data.user) throw new Error("No se pudo iniciar la sesión de jugador.");
+    return data.user.id;
+  }
+
+  async function createRoom() {
+    setConnectionBusy(true);
+    setConnectionError("");
+    try {
+      await ensureAnonymousUser();
+      const { data, error } = await supabase!.rpc("create_game_room", { p_room_name: roomName, p_player_name: playerName });
+      if (error) throw error;
+      const result = data as { room: { id: string }; player: { id: string } };
+      await loadRoom(result.room.id, result.player.id);
+    } catch (error) {
+      setConnectionError(error instanceof Error ? error.message : "No pudimos crear la sala.");
+    } finally { setConnectionBusy(false); }
+  }
+
+  async function joinRoom() {
+    setConnectionBusy(true);
+    setConnectionError("");
+    try {
+      await ensureAnonymousUser();
+      const { data, error } = await supabase!.rpc("join_game_room", { p_pin: joinPin, p_player_name: playerName });
+      if (error) throw error;
+      const result = data as { room: { id: string }; player: { id: string } };
+      await loadRoom(result.room.id, result.player.id);
+    } catch (error) {
+      setConnectionError(error instanceof Error ? error.message : "No pudimos unirnos a la sala.");
+    } finally { setConnectionBusy(false); }
+  }
+
+  async function leaveRoom() {
+    window.localStorage.removeItem("paraya-room-session");
+    setActiveRoom(null);
+    setPlayerId("");
+    setPlayers([]);
+    setRounds([]);
+    setGuestWaitingDismissed(false);
+    setPhase("entry");
+  }
+
+  async function returnHomeAfterCancellation() {
+    setRoomCancelledNotice(false);
+    setJoinPin("");
+    setEntryMode("create");
+    setConnectionError("");
+    await leaveRoom();
+  }
+
+  useEffect(() => {
+    if (!roomCancelledNotice) return;
+    const timer = window.setTimeout(() => void returnHomeAfterCancellation(), 5000);
+    return () => window.clearTimeout(timer);
+  }, [roomCancelledNotice]);
+
+  async function cancelRoom() {
+    if (!supabase || !activeRoom || !isHost || phase !== "lobby" || cancelBusy) return;
+    setCancelBusy(true);
+    const { error } = await supabase.rpc("cancel_game_room", { p_room_id: activeRoom.id });
+    setCancelBusy(false);
+    if (error) { message(error.message); return; }
+    await leaveRoom();
+    setConnectionError("");
+    message("Sala cancelada.");
+  }
+
+  useEffect(() => {
+    if (!supabase) {
+      setConnectionError("Falta configurar la conexión de Supabase en .env.local.");
+      return;
+    }
+    const pinFromLink = new URLSearchParams(window.location.search).get("pin");
+    if (pinFromLink) { setJoinPin(pinFromLink.toUpperCase()); setEntryMode("join"); }
+    const stored = window.localStorage.getItem("paraya-room-session");
+    if (!stored) return;
+    try {
+      const session = JSON.parse(stored) as { roomId?: string; playerId?: string };
+      if (session.roomId && session.playerId) void loadRoom(session.roomId, session.playerId);
+    } catch { window.localStorage.removeItem("paraya-room-session"); }
+  }, []);
+
+  useEffect(() => {
+    if (!supabase || !activeRoom || !playerId) return;
+    const channel = supabase.channel(`paraya-room-${activeRoom.id}`)
+      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "game_rooms", filter: `id=eq.${activeRoom.id}` }, () => void loadRoom(activeRoom.id, playerId))
+      .on("postgres_changes", { event: "*", schema: "public", table: "game_players", filter: `room_id=eq.${activeRoom.id}` }, async () => {
+        const { data } = await supabase.from("game_players").select("id,user_id,display_name,is_host").eq("room_id", activeRoom.id).order("joined_at");
+        if (data) setPlayers(data.map((item) => ({ id: item.id, userId: item.user_id, name: item.display_name, isHost: item.is_host })));
+      })
+      .subscribe();
+    return () => { void supabase.removeChannel(channel); };
+  }, [activeRoom?.id, playerId]);
+
+  useEffect(() => {
+    if (!supabase || !activeRoom || !isHost || phase === "entry") return;
+    const serialized = JSON.stringify(sharedGameState);
+    if (serialized === persistedState.current) return;
+    const timer = window.setTimeout(async () => {
+      persistedState.current = serialized;
+      const { error } = await supabase.rpc("update_game_room", { p_room_id: activeRoom.id, p_game_state: sharedGameState, p_room_name: roomName });
+      if (error) message(error.message);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [activeRoom?.id, isHost, phase, roomName, sharedGameState]);
+
+  useEffect(() => () => { for (const timer of answerTimers.current.values()) window.clearTimeout(timer); }, []);
+
+  useEffect(() => {
+    if (phase !== "spinning" || !pendingLetter) return;
+    setSpinInMotion(false);
+    setSpinSettled(false);
+    const frame = window.requestAnimationFrame(() => setSpinInMotion(true));
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const spinDuration = reducedMotion ? 180 : 3350;
+    const revealHold = 2600;
+    const revealTimer = window.setTimeout(() => setSpinSettled(true), spinDuration);
+    const timer = window.setTimeout(() => {
+      const nextRound = { letter: pendingLetter, answers: {}, decisions: {} };
+      setRounds((all) => pendingRoundKind === "new" ? [nextRound] : [...all, nextRound]);
+      if (pendingRoundKind === "new") setRoundNumber(1);
+      else setRoundNumber((number) => number + 1);
+      setSeconds(duration);
+      setPhase("playing");
+    }, spinDuration + revealHold);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(revealTimer);
+      window.clearTimeout(timer);
+    };
+  }, [phase, pendingLetter, pendingRoundKind, duration]);
+
+  useEffect(() => {
+    if (phase !== "stop-reveal") return;
+    if (!isHost) return;
+    const timer = window.setTimeout(() => void openReview(), 5200);
+    return () => window.clearTimeout(timer);
+  }, [phase, isHost, activeRoom?.id]);
+
+  useEffect(() => {
+    if (phase !== "results" || roundNumber < roundCount) return;
+    const timer = window.setTimeout(() => setPhase("podium"), 4500);
+    return () => window.clearTimeout(timer);
+  }, [phase, roundNumber, roundCount]);
 
   useEffect(() => {
     if (phase !== "playing" || mode !== "automatic") return;
-    const timer = window.setInterval(() => setSeconds((s) => {
-      if (s <= 1) { window.clearInterval(timer); setPhase((p) => p === "playing" ? "review" : p); return 0; }
-      return s - 1;
-    }), 1000);
-    return () => window.clearInterval(timer);
-  }, [phase, mode, roundNumber]);
+    if (seconds <= 0) {
+      if (isHost) void stopRound();
+      return;
+    }
+    const timer = window.setTimeout(() => setSeconds(seconds - 1), 1000);
+    return () => window.clearTimeout(timer);
+  }, [phase, mode, seconds, roundNumber, isHost]);
 
   function message(text: string) { setToast(text); window.setTimeout(() => setToast(""), 2600); }
+  function openShareDialog() {
+    if (!activeRoom) return;
+    setShareLink(`${window.location.origin}/?pin=${activeRoom.pin}`);
+    setInviteCopied(false);
+    setShareDialogOpen(true);
+  }
+  async function copyInviteLink() {
+    try {
+      await navigator.clipboard.writeText(shareLink);
+      setInviteCopied(true);
+      window.setTimeout(() => setInviteCopied(false), 2200);
+    } catch {
+      message("No se pudo copiar el enlace en este navegador.");
+    }
+  }
+  async function shareInviteLink() {
+    if (!navigator.share) { await copyInviteLink(); return; }
+    try {
+      await navigator.share({ title: `Únete a ${roomName}`, text: `Te invito a jugar ParaYA. PIN: ${roomPin}`, url: shareLink });
+    } catch (error) {
+      if (error instanceof Error && error.name !== "AbortError") message("No se pudo abrir el menú para compartir.");
+    }
+  }
   function toggleCategory(id: string) { setSelectedCategories((v) => v.includes(id) ? v.filter((x) => x !== id) : [...v, id]); }
   function toggleLetter(letter: string) { setLetters((v) => v.includes(letter) ? v.filter((x) => x !== letter) : [...v, letter]); }
-  function addPlayer() {
-    const name = newPlayer.trim();
-    if (!name) return;
-    if (players.some((p) => normalize(p.name) === normalize(name))) { message("Ese nombre ya está en la sala."); return; }
-    setPlayers((v) => [...v, { id: uid(), name: name.slice(0, 24) }]); setNewPlayer("");
+  async function renamePlayer(targetPlayerId: string, name: string) {
+    const nextName = name.trim().slice(0, 24);
+    const savedName = players.find((player) => player.id === targetPlayerId)?.name;
+    if (!supabase || !targetPlayerId || !nextName || nextName === savedName) return;
+    const { error } = await supabase.rpc("rename_game_player", { p_player_id: targetPlayerId, p_display_name: nextName });
+    if (error) message(error.message);
+    else {
+      setPlayers((all) => all.map((player) => player.id === targetPlayerId ? { ...player, name: nextName } : player));
+      if (targetPlayerId === playerId) setPlayerName(nextName);
+    }
   }
   function addCustomCategory() {
     const name = customName.trim().replace(/\s+/g, " ");
@@ -71,24 +407,103 @@ export default function Home() {
     const category = { id: uid(), name: name.slice(0, 32) };
     setCustomCategories((v) => [...v, category]); setSelectedCategories((v) => [...v, category.id]); setCustomName("");
   }
+  function spinForRound(kind: "new" | "next") {
+    const letter = letters[Math.floor(Math.random() * letters.length)];
+    const reel = Array.from({ length: 28 }, () => letters[Math.floor(Math.random() * letters.length)]);
+    reel.push(letter);
+    setSpinningLetters(reel);
+    setPendingLetter(letter);
+    setPendingRoundKind(kind);
+    setSpinInMotion(false);
+    setPhase("spinning");
+  }
   function startGame() {
-    if (players.length < 2) { message("Invita al menos a otra persona para comenzar."); return; }
+    if (!isHost) return;
+    if (players.length < 2) { setInvitePromptOpen(true); return; }
     if (!activeCategories.length) { message("Activa al menos una categoría."); return; }
     if (!letters.length) { message("Selecciona al menos una letra."); return; }
-    const letter = letters[Math.floor(Math.random() * letters.length)];
-    setRounds([{ letter, answers: {}, decisions: {} }]); setRoundNumber(1); setSeconds(duration); setPhase("playing");
+    spinForRound("new");
   }
-  function updateAnswer(playerId: string, categoryId: string, value: string) {
-    setRounds((all) => all.map((round, i) => i === all.length - 1 ? { ...round, answers: { ...round.answers, [playerId]: { ...round.answers[playerId], [categoryId]: value.slice(0, 60) } } } : round));
+  function updateAnswer(answerPlayerId: string, categoryId: string, value: string) {
+    const answer = value.slice(0, 60);
+    setRounds((all) => all.map((round, i) => i === all.length - 1 ? { ...round, answers: { ...round.answers, [answerPlayerId]: { ...round.answers[answerPlayerId], [categoryId]: answer } } } : round));
+    if (!supabase || !activeRoom || playerId !== answerPlayerId) return;
+    const timerKey = `${answerPlayerId}:${categoryId}`;
+    const previousTimer = answerTimers.current.get(timerKey);
+    if (previousTimer) window.clearTimeout(previousTimer);
+    const timer = window.setTimeout(async () => {
+      answerTimers.current.delete(timerKey);
+      const { error } = await supabase.rpc("save_game_answer", { p_room_id: activeRoom.id, p_round_number: roundNumber, p_player_id: answerPlayerId, p_category_id: categoryId, p_answer: answer });
+      if (error) message(error.message);
+    }, 250);
+    answerTimers.current.set(timerKey, timer);
   }
-  function closeRound() { setPhase((p) => p === "playing" ? "review" : p); }
-  function stopRound() {
-    const incomplete = activeCategories.some((c) => !(currentRound?.answers[activePlayer]?.[c.id] ?? "").trim());
-    if (incomplete) { message("Completa todas las categorías antes de presionar Stop."); return; }
-    closeRound();
+  function closeRound() {
+    setPhase((p) => p === "playing" ? "stop-reveal" : p);
   }
-  function setDecision(playerId: string, categoryId: string, decision: AnswerState) {
-    setRounds((all) => all.map((round, i) => i === all.length - 1 ? { ...round, decisions: { ...round.decisions, [`${playerId}:${categoryId}`]: decision } } : round));
+  async function stopRound() {
+    if (!supabase || !activeRoom || phase !== "playing" || stoppingRound) return;
+    setStoppingRound(true);
+    try {
+      for (const category of activeCategories) {
+        const timerKey = `${playerId}:${category.id}`;
+        const timer = answerTimers.current.get(timerKey);
+        if (timer) window.clearTimeout(timer);
+        answerTimers.current.delete(timerKey);
+      }
+      const saves = await Promise.all(activeCategories.map((category) => supabase.rpc("save_game_answer", {
+        p_room_id: activeRoom.id,
+        p_round_number: roundNumber,
+        p_player_id: playerId,
+        p_category_id: category.id,
+        p_answer: currentRound?.answers[playerId]?.[category.id] ?? "",
+      })));
+      const failedSave = saves.find((result) => result.error)?.error;
+      if (failedSave) throw failedSave;
+      const { error } = await supabase.rpc("stop_game_round", { p_room_id: activeRoom.id });
+      if (error && !error.message.includes("ya está detenida")) throw error;
+      closeRound();
+    } catch (error) {
+      message(error instanceof Error ? error.message : "No se pudo detener la ronda.");
+    } finally {
+      setStoppingRound(false);
+    }
+  }
+  async function openReview() {
+    if (!supabase || !activeRoom || !isHost || phase !== "stop-reveal") return;
+    const reviewState = { ...sharedGameState, phase: "review" };
+    const { error: updateError } = await supabase.rpc("update_game_room", { p_room_id: activeRoom.id, p_game_state: reviewState, p_room_name: roomName });
+    if (updateError) { message(updateError.message); return; }
+    setPhase("review");
+    const { data, error } = await supabase.from("game_answers").select("round_number,player_id,category_id,answer,decision").eq("room_id", activeRoom.id).eq("round_number", roundNumber);
+    if (error) { message(error.message); return; }
+    const withAnswers = { ...(currentRound ?? { letter: "", answers: {}, decisions: {} }), answers: {} as Record<string, Record<string, string>>, decisions: {} as Record<string, AnswerState> };
+    for (const row of data ?? []) {
+      withAnswers.answers[row.player_id] ??= {};
+      withAnswers.answers[row.player_id][row.category_id] = row.answer;
+      withAnswers.decisions[`${row.player_id}:${row.category_id}`] = row.decision as AnswerState;
+    }
+    const reviewed = prepareReviewRound(withAnswers, players, activeCategories);
+    await Promise.all(players.flatMap((player) => activeCategories.map((category) => supabase.rpc("set_game_answer_decision", {
+      p_room_id: activeRoom.id,
+      p_round_number: roundNumber,
+      p_player_id: player.id,
+      p_category_id: category.id,
+      p_decision: reviewed.decisions[`${player.id}:${category.id}`],
+    }))));
+    setRounds((all) => all.map((round, index) => index === all.length - 1 ? reviewed : round));
+  }
+  function endGame() {
+    if (!isHost) return;
+    setRounds([]);
+    setRoundNumber(1);
+    setSeconds(duration);
+    setSpinInMotion(false);
+    setPhase("lobby");
+  }
+  function setDecision(decidedPlayerId: string, categoryId: string, decision: AnswerState) {
+    setRounds((all) => all.map((round, i) => i === all.length - 1 ? { ...round, decisions: { ...round.decisions, [`${decidedPlayerId}:${categoryId}`]: decision } } : round));
+    if (supabase && activeRoom && isHost) void supabase.rpc("set_game_answer_decision", { p_room_id: activeRoom.id, p_round_number: roundNumber, p_player_id: decidedPlayerId, p_category_id: categoryId, p_decision: decision });
   }
   function scoreFor(playerId: string, round: Round) {
     return activeCategories.reduce((sum, cat) => {
@@ -101,35 +516,157 @@ export default function Home() {
   }
   const totals = players.map((p) => ({ ...p, score: rounds.reduce((n, round) => n + scoreFor(p.id, round), 0) })).sort((a, b) => b.score - a.score);
   const roundScores = currentRound ? players.map((p) => ({ ...p, score: scoreFor(p.id, currentRound) })).sort((a, b) => b.score - a.score) : [];
-  const roomPin = initialRoom;
+  const roomPin = activeRoom?.pin ?? "";
+  const canInviteDuringGame = !!activeRoom && ["spinning", "playing", "stop-reveal", "review", "results"].includes(phase);
 
   return <main className="app-shell">
-    <header className="topbar"><a className="brand" href="#"><span className="brand-mark">P</span> ParaYA</a><div className="top-right"><span className="online-dot" /> Sala privada <button className="avatar" title="Tu perfil">T</button></div></header>
+    <header className="topbar"><a className="brand" href="#" aria-label="ParaYA — Juego Stop"><Image className="brand-logo" src="/logo-paraya.png" alt="Logo oficial de ParaYA" width={1000} height={548} priority /><span className="brand-tagline">Juego Stop</span></a><div className="top-right"><span className="online-dot" /> {activeRoom ? (isHost ? "Anfitrión" : "Jugador") : "Juego en línea"}{canInviteDuringGame && <button className="live-share-button" aria-label="Compartir invitación a la sala" title="Invitar jugadores" onClick={openShareDialog}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" /><path d="m8.7 10.7 6.6-4.4M8.7 13.3l6.6 4.4" /></svg></button>}{activeRoom && <button className="leave-room-button" onClick={() => void leaveRoom()}>Salir</button>}<button className="avatar" title={playerName || "Tu perfil"}>{playerName.slice(0, 1).toUpperCase() || "•"}</button></div></header>
     <div className="layout">
       <section className="main-column">
-        <div className="eyebrow"><span className="sparkle">✳</span> EL JUEGO DE SIEMPRE, COMO NUNCA</div>
-        {phase === "lobby" ? <>
-          <div className="hero"><h1>Una letra.<br /><em>Mil recuerdos.</em></h1><p>Reúne a tus amigos y que gane quien tenga la respuesta más ingeniosa.</p></div>
-          <div className="room-banner"><div className="room-icon">✦</div><div className="room-copy"><span>ESTÁS EN LA SALA</span><strong>{roomName}</strong></div><div className="pin-block"><span>PIN DE DEMOSTRACIÓN</span><strong>{roomPin}</strong></div><button className="share-button" onClick={() => navigator.clipboard?.writeText(roomPin).then(() => message("PIN copiado. La demo solo funciona en esta pestaña."))}>↗ <span>Copiar PIN</span></button></div>
-          <section className="card players-card"><div className="section-head"><div><span className="step-label">01 — ANTES DE JUGAR</span><h2>La mesa está lista</h2></div><span className="count-pill">{players.length} jugadores</span></div><div className="player-list">{players.map((p, i) => <div className="player-row" key={p.id}><div className={`player-avatar avatar-${i % 5}`}>{p.name.slice(0, 1).toUpperCase()}</div><input className="player-name-input" aria-label={`Nombre de ${p.name}`} value={p.name} maxLength={24} onChange={(e) => setPlayers((all) => all.map((item) => item.id === p.id ? { ...item, name: e.target.value } : item))} />{p.id === "host" && <span className="host-pill">ANFITRIÓN</span>}<span className="ready-check">✓</span></div>)}</div><div className="add-player"><span>＋</span><input value={newPlayer} onChange={(e) => setNewPlayer(e.target.value)} onKeyDown={(e) => e.key === "Enter" && addPlayer()} placeholder="Añade un nombre para la demo local" maxLength={24} /><button onClick={addPlayer}>Añadir</button></div><p className="demo-note">Demo local: agrega participantes para probar la partida en este navegador.</p></section>
-          <section className="card setup-card"><div className="section-head"><div><span className="step-label">02 — PREPARA LA PARTIDA</span><h2>Reglas a tu manera</h2></div></div>
+        <div className="eyebrow">EL JUEGO DE SIEMPRE, COMO NUNCA</div>
+        {phase === "entry" ? <>
+          <div className="hero"><div className="hero-copy"><h1>Una letra.<br /><em>Mil recuerdos.</em></h1><p>Juega en tiempo real con tus amigos. Crea una sala o entra con su PIN.</p></div><div className="hero-mascot"><Image src="/personaje-paraya.png" alt="Personaje de ParaYA, listo para jugar Stop" width={700} height={923} priority className="mascot-image" /></div></div>
+          <section className="card entry-card">
+            <div className="entry-tabs"><button className={entryMode === "create" ? "selected" : ""} onClick={() => { setEntryMode("create"); setConnectionError(""); }}>Crear sala</button><button className={entryMode === "join" ? "selected" : ""} onClick={() => { setEntryMode("join"); setConnectionError(""); }}>Unirme con PIN</button></div>
+            <label className="field-label" htmlFor="player-name">Tu nombre</label><input id="player-name" className="text-field" value={playerName} onChange={(event) => setPlayerName(event.target.value.slice(0, 24))} maxLength={24} placeholder="¿Cómo te llamas?" autoComplete="nickname" />
+            {entryMode === "create" ? <><label className="field-label entry-label" htmlFor="new-room-name">Nombre de la sala</label><input id="new-room-name" className="text-field" value={roomName} onChange={(event) => setRoomName(event.target.value.slice(0, 32))} maxLength={32} placeholder="Sala ParaYA" /><button className="primary-button entry-submit" disabled={connectionBusy || !playerName.trim()} onClick={() => void createRoom()}>{connectionBusy ? "Creando sala…" : "Crear sala"}</button></> : <><label className="field-label entry-label" htmlFor="room-pin">PIN de la sala</label><input id="room-pin" className="text-field entry-pin" value={joinPin} onChange={(event) => setJoinPin(event.target.value.toUpperCase().replace(/[^A-F0-9]/g, "").slice(0, 6))} onKeyDown={(event) => event.key === "Enter" && void joinRoom()} maxLength={6} placeholder="Ej. A4F29C" autoComplete="off" /><button className="primary-button entry-submit" disabled={connectionBusy || !playerName.trim() || joinPin.length !== 6} onClick={() => void joinRoom()}>{connectionBusy ? "Buscando sala…" : "Entrar a la sala"}</button></>}
+            {connectionError && <p className="connection-error" role="alert">{connectionError}{connectionError.includes("Anonymous") || connectionError.includes("anonymous") ? " Activa Anonymous Sign-Ins en Supabase → Authentication → Sign In / Providers." : ""}</p>}
+          </section>
+        </> : phase === "lobby" ? <>
+          <div className="hero"><div className="hero-copy"><h1>Una letra.<br /><em>Mil recuerdos.</em></h1><p>Reúne a tus amigos y que gane quien tenga la respuesta más ingeniosa.</p></div><div className="hero-mascot"><Image src="/personaje-paraya.png" alt="Personaje de ParaYA, listo para jugar Stop" width={700} height={923} priority className="mascot-image" /></div></div>
+          <div className="room-banner"><div className="room-copy"><span>ESTÁS EN LA SALA</span><strong>{roomName}</strong></div><div className="pin-block"><span>PIN DE LA SALA</span><strong>{roomPin}</strong></div><button className="share-button" onClick={openShareDialog}>Invitar</button></div>
+          <section className="card players-card"><div className="section-head"><div><span className="step-label">01 — ANTES DE JUGAR</span><h2>La mesa está lista</h2></div><span className="count-pill">{players.length} jugadores</span></div><div className="player-list">{players.map((p, i) => <div className="player-row" key={p.id}><div className={`player-avatar avatar-${i % 5}`}>{p.name.slice(0, 1).toUpperCase()}</div>{p.id === playerId || isHost ? <input className="player-name-input" aria-label={`Nombre de ${p.name}`} value={p.id === playerId ? playerName : p.name} maxLength={24} onChange={(event) => { const value = event.target.value.slice(0, 24); if (p.id === playerId) setPlayerName(value); else setPlayers((all) => all.map((player) => player.id === p.id ? { ...player, name: value } : player)); }} onBlur={(event) => void renamePlayer(p.id, event.target.value)} /> : <strong>{p.name}</strong>}{p.isHost && <span className="host-pill">ANFITRIÓN</span>}<span className="ready-check">✓</span></div>)}</div><p className="room-invite-note">Comparte el PIN para que tus amigos se unan desde sus dispositivos.</p></section>
+          {isHost ? <section className="card setup-card"><div className="section-head"><div><span className="step-label">02 — PREPARA LA PARTIDA</span><h2>Reglas a tu manera</h2></div></div>
             <label className="field-label" htmlFor="room-name">Nombre de la sala</label><input id="room-name" className="text-field" value={roomName} onChange={(e) => setRoomName(e.target.value.slice(0, 32))} maxLength={32} />
-            <div className="setting-grid"><div><label className="field-label" htmlFor="round-count">Número de rondas</label><div className="stepper"><button aria-label="Menos rondas" onClick={() => setRoundCount((n) => Math.max(2, n - 1))}>−</button><strong id="round-count">{roundCount}</strong><button aria-label="Más rondas" onClick={() => setRoundCount((n) => Math.min(10, n + 1))}>＋</button></div><small>Entre 2 y 10 rondas</small></div><div><span className="field-label">Modo de juego</span><div className="mode-switch"><button className={mode === "manual" ? "selected" : ""} onClick={() => setMode("manual")}>Manual</button><button className={mode === "automatic" ? "selected" : ""} onClick={() => setMode("automatic")}>Con tiempo</button></div>{mode === "automatic" && <div className="duration-control"><input type="number" min={30} max={300} value={duration} onChange={(e) => setDuration(Math.max(30, Math.min(300, Number(e.target.value))))} /><span>segundos</span></div>}</div></div>
+            <div className="setting-grid"><div><label className="field-label" htmlFor="round-count">Número de rondas</label><div className="stepper"><button aria-label="Menos rondas" onClick={() => setRoundCount((n) => Math.max(2, n - 1))}>−</button><strong id="round-count">{roundCount}</strong><button aria-label="Más rondas" onClick={() => setRoundCount((n) => Math.min(10, n + 1))}>＋</button></div><small>Entre 2 y 10 rondas</small></div><div className="mode-setting"><span className="field-label mode-label">Modo de juego</span><div className="mode-switch"><button className={mode === "manual" ? "selected" : ""} onClick={() => setMode("manual")}>Manual</button><button className={mode === "automatic" ? "selected" : ""} onClick={() => setMode("automatic")}>Con tiempo</button></div>{mode === "automatic" && <div className="duration-control"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="13" r="8" /><path d="M12 9v4l2.5 1.5M9 2h6M12 2v3M19 5l1.5 1.5" /></svg><input aria-label="Duración de la ronda en segundos" type="number" inputMode="numeric" min={30} max={300} step={1} value={durationDraft} onChange={(event) => setDurationDraft(event.target.value)} onBlur={() => { const parsed = Number(durationDraft); const nextDuration = durationDraft ? Math.max(30, Math.min(300, parsed)) : duration; setDuration(nextDuration); setDurationDraft(String(nextDuration)); }} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} /><span>segundos</span></div>}</div></div>
             <div className="subhead"><div><span className="field-label">Categorías</span><p>Elige las que quieras para esta partida.</p></div><span className="count-pill">{activeCategories.length} activas</span></div>
             <div className="category-grid">{[...DEFAULTS, ...SUGGESTIONS].map((c) => <button key={c.id} className={`category-chip ${selectedCategories.includes(c.id) ? "checked" : ""}`} onClick={() => toggleCategory(c.id)}><span>{selectedCategories.includes(c.id) ? "✓" : "+"}</span>{c.name}</button>)}{customCategories.map((c) => <button key={c.id} className={`category-chip ${selectedCategories.includes(c.id) ? "checked" : ""}`} onClick={() => toggleCategory(c.id)}><span>{selectedCategories.includes(c.id) ? "✓" : "+"}</span>{c.name}</button>)}</div>
             <div className="custom-row"><input className="text-field" value={customName} onChange={(e) => setCustomName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && addCustomCategory()} placeholder="Añadir categoría personalizada" maxLength={32} /><button className="outline-button" onClick={addCustomCategory}>＋ Añadir</button></div>
             <div className="subhead letters-head"><div><span className="field-label">Letras disponibles</span><p>También puedes jugar con la Ñ.</p></div><button className="text-button" onClick={() => setLetters(letters.length === ALPHABET.length ? [] : [...ALPHABET])}>{letters.length === ALPHABET.length ? "Ninguna" : "Todas"}</button></div>
             <div className="letter-grid">{ALPHABET.map((letter) => <button key={letter} className={letters.includes(letter) ? "letter selected" : "letter"} onClick={() => toggleLetter(letter)}>{letter}</button>)}</div>
-          </section>
-          <button className="primary-button start-button" onClick={startGame}>Empezar partida <span>→</span></button><p className="privacy-note">🔒 En esta demo, los datos viven solo en esta pestaña.</p>
+          </section> : <section className="card guest-waiting"><span className="step-label">ESTÁS EN LA SALA</span><h2>Esperando al anfitrión</h2><p>El anfitrión elegirá las categorías y las letras. La partida aparecerá aquí cuando empiece.</p></section>}
+          {isHost ? <div className="lobby-actions"><button className="cancel-room-button" onClick={() => void cancelRoom()} disabled={cancelBusy}>{cancelBusy ? "Cancelando…" : "Cancelar sala"}</button><button className="primary-button start-button" onClick={startGame}>Empezar partida</button></div> : <p className="privacy-note">Estás conectado. Espera a que el anfitrión inicie la partida.</p>}
         </> : <>
-          <div className="game-heading"><div><span className="step-label">{phase === "playing" ? "EN JUEGO" : phase === "review" ? "REVISIÓN DEL ANFITRIÓN" : "RESULTADOS"} · RONDA {roundNumber} DE {roundCount}</span><h1>{phase === "playing" ? <>¡Piensa rápido,<br /><em>la letra es...</em></> : phase === "review" ? <>Revisemos<br /><em>las respuestas.</em></> : <>¡Buena partida,<br /><em>equipo!</em></>}</h1></div><div className="letter-card"><span>LETRA</span><strong>{currentRound?.letter}</strong></div></div>
-          {phase === "playing" && <section className="card game-card"><div className="play-toolbar"><div><span className="field-label">Respondiendo como</span><select value={activePlayer} onChange={(e) => setActivePlayer(e.target.value)}>{players.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select></div>{mode === "automatic" && <div className="timer"><span>TIEMPO</span><strong>00:{String(seconds).padStart(2, "0")}</strong></div>}</div><p className="hint">Escribe una respuesta por categoría que empiece con <b>{currentRound?.letter}</b>.</p><div className="answer-list">{activeCategories.map((cat, i) => <label className="answer-row" key={cat.id}><span className="answer-index">{String(i + 1).padStart(2, "0")}</span><span className="answer-name">{cat.name}</span><input value={currentRound?.answers[activePlayer]?.[cat.id] ?? ""} onChange={(e) => updateAnswer(activePlayer, cat.id, e.target.value)} placeholder={`Una palabra con ${currentRound?.letter}...`} autoComplete="off" /></label>)}</div><button className="stop-button" onClick={stopRound}>✋ ¡STOP!</button><p className="stop-hint">Cuando termines todas tus respuestas, detén la ronda.</p></section>}
-          {phase === "review" && <section className="card review-card"><div className="review-top"><div><span className="step-label">VALIDACIÓN</span><h2>Revisa cada respuesta</h2></div><span className="host-pill">SOLO ANFITRIÓN</span></div><p className="hint">Aprueba, veta o marca como duplicada cada respuesta. Las tildes y la Ñ se conservan al comparar.</p>{activeCategories.map((cat) => <div className="review-category" key={cat.id}><h3>{cat.name}</h3>{players.map((p) => { const value = currentRound?.answers[p.id]?.[cat.id] ?? ""; const decision = currentRound?.decisions[`${p.id}:${cat.id}`] ?? "approved"; return <div className={`review-answer ${decision}`} key={p.id}><div><strong>{value || "Sin respuesta"}</strong><small>{p.name}</small></div>{value && <div className="decision-buttons"><button title="Aprobar" onClick={() => setDecision(p.id, cat.id, "approved")}>✓</button><button title="Marcar duplicada" onClick={() => setDecision(p.id, cat.id, "duplicate")}>≋</button><button title="Vetar" onClick={() => setDecision(p.id, cat.id, "vetoed")}>×</button></div>}</div>})}</div>)}<button className="primary-button" onClick={() => setPhase("results")}>Terminar revisión <span>→</span></button></section>}
-          {phase === "results" && <section className="card results-card"><span className="step-label">RONDA {roundNumber}</span><h2>Clasificación de la ronda</h2>{roundScores.map((p, i) => <div className="score-row" key={p.id}><span className="place-number">{i > 0 && p.score === roundScores[i - 1].score ? i : i + 1}</span><span className={`player-avatar avatar-${i % 5}`}>{p.name.slice(0, 1).toUpperCase()}</span><strong>{p.name}</strong><span className="score-value">{p.score} <small>pts</small></span></div>)}<span className="step-label total-label">ACUMULADO DE LA PARTIDA</span>{totals.map((p, i) => <div className="score-row" key={`total-${p.id}`}><span className="place-number">{i > 0 && p.score === totals[i - 1].score ? i : i + 1}</span><span className={`player-avatar avatar-${i % 5}`}>{p.name.slice(0, 1).toUpperCase()}</span><strong>{p.name}</strong><span className="score-value">{p.score} <small>pts</small></span></div>)}<div className="result-actions">{roundNumber < roundCount ? <button className="primary-button" onClick={() => { const letter = letters[Math.floor(Math.random() * letters.length)]; setRounds((v) => [...v, { letter, answers: {}, decisions: {} }]); setRoundNumber((n) => n + 1); setSeconds(duration); setPhase("playing"); }}>Siguiente ronda <span>→</span></button> : <button className="outline-button" onClick={() => { setPhase("lobby"); setRounds([]); }}>Nueva partida</button>}</div><button className="text-button" onClick={() => setPhase("review")}>Volver a revisar esta ronda</button></section>}
+          {phase !== "podium" && <div className="game-heading"><div><span className="step-label">{phase === "playing" ? "EN JUEGO" : phase === "review" ? "REVISIÓN DEL ANFITRIÓN" : "RESULTADOS"} · RONDA {roundNumber} DE {roundCount}</span><h1>{phase === "playing" ? <>¡Piensa rápido,<br /><em>la letra es...</em></> : phase === "review" ? <>Revisemos<br /><em>las respuestas.</em></> : <>¡Buena partida,<br /><em>equipo!</em></>}</h1></div><div className="letter-card"><span>LETRA</span><strong>{currentRound?.letter}</strong></div></div>}
+          {phase === "playing" && <section className="card game-card">
+            <div className="play-toolbar">
+              <div><span className="field-label">Respondiendo como</span><strong className="active-player-name">{players.find((player) => player.id === playerId)?.name}</strong></div>
+              <div className="play-toolbar-actions">
+                {isHost && <button className="end-game-button" onClick={endGame}>Terminar partida</button>}
+                {mode === "automatic" && <div className="timer"><span>TIEMPO</span><strong>00:{String(seconds).padStart(2, "0")}</strong></div>}
+              </div>
+            </div>
+            <p className="hint">Escribe una respuesta por categoría que empiece con <b>{currentRound?.letter}</b>.</p>
+            <div className="answer-list">{activeCategories.map((cat, i) => <label className="answer-row" key={cat.id}><span className="answer-index">{String(i + 1).padStart(2, "0")}</span><span className="answer-name">{cat.name}</span><input disabled={stoppingRound} value={currentRound?.answers[playerId]?.[cat.id] ?? ""} onChange={(e) => updateAnswer(playerId, cat.id, e.target.value)} placeholder={`Una palabra con ${currentRound?.letter}...`} autoComplete="off" /></label>)}</div>
+            <button className="stop-button" onClick={stopRound} disabled={stoppingRound}>{stoppingRound ? "Guardando respuestas…" : "✋ ¡STOP!"}</button><p className="stop-hint">Cuando termines todas tus respuestas, detén la ronda.</p>
+          </section>}
+          {phase === "review" && (isHost ? <section className="card review-card">
+            <div className="review-top">
+              <div><span className="step-label">VALIDACIÓN</span><h2>Revisa cada respuesta</h2></div>
+              <div className="review-visual"><Image src="/personaje-paraya.png" alt="Personaje ParaYA acompañando la revisión" width={700} height={923} priority className="review-mascot" /><span className="host-pill">SOLO ANFITRIÓN</span></div>
+            </div>
+            <p className="hint">Aprueba, veta o marca como duplicada cada respuesta. Las tildes y la Ñ se conservan al comparar.</p>
+            {activeCategories.map((cat) => <div className="review-category" key={cat.id}>
+              <h3>{cat.name}</h3>
+              {players.map((p) => {
+                const value = currentRound?.answers[p.id]?.[cat.id] ?? "";
+                const decision = currentRound?.decisions[`${p.id}:${cat.id}`] ?? "approved";
+                const status = decision === "duplicate" ? "Duplicada" : decision === "vetoed" ? "Vetada" : "Aprobada";
+                return <div className={`review-answer ${decision}`} key={p.id}>
+                  <div><strong>{value || "Sin respuesta"}</strong><small>{p.name} · {status}</small></div>
+                  {value && <div className="decision-buttons"><button title="Aprobar" onClick={() => setDecision(p.id, cat.id, "approved")}>✓</button><button title="Marcar duplicada" onClick={() => setDecision(p.id, cat.id, "duplicate")}>≋</button><button title="Vetar" onClick={() => setDecision(p.id, cat.id, "vetoed")}>×</button></div>}
+                </div>;
+              })}
+            </div>)}
+            <button className="primary-button" onClick={() => setPhase("results")}>Terminar revisión <span>→</span></button>
+          </section> : <section className="card guest-waiting"><span className="step-label">VALIDACIÓN</span><h2>El anfitrión revisa las respuestas</h2><p>Los puntajes aparecerán en cuanto termine la revisión.</p></section>)}
+          {phase === "results" && <section className="card results-card">
+            <div className="results-heading">
+              <div><span className="step-label">RONDA {roundNumber}</span><h2>Clasificación de la ronda</h2></div>
+              <div className="results-mascot-wrap"><Image src="/personaje-paraya.png" alt="Personaje ParaYA celebrando los resultados" width={700} height={923} className="results-mascot" /></div>
+            </div>
+            {roundScores.map((p, i) => <div className="score-row" key={p.id}><span className="place-number">{i > 0 && p.score === roundScores[i - 1].score ? i : i + 1}</span><span className={`player-avatar avatar-${i % 5}`}>{p.name.slice(0, 1).toUpperCase()}</span><strong>{p.name}</strong><span className="score-value">{p.score} <small>pts</small></span></div>)}
+            <span className="step-label total-label">ACUMULADO DE LA PARTIDA</span>
+            {totals.map((p, i) => <div className="score-row" key={`total-${p.id}`}><span className="place-number">{i > 0 && p.score === totals[i - 1].score ? i : i + 1}</span><span className={`player-avatar avatar-${i % 5}`}>{p.name.slice(0, 1).toUpperCase()}</span><strong>{p.name}</strong><span className="score-value">{p.score} <small>pts</small></span></div>)}
+            {roundNumber < roundCount && (isHost ? <div className="result-actions"><button className="primary-button" onClick={() => spinForRound("next")}>Siguiente ronda <span>→</span></button></div> : <p className="privacy-note">Esperando a que el anfitrión inicie la siguiente ronda.</p>)}
+            {isHost && <button className="text-button" onClick={() => setPhase("review")}>Volver a revisar esta ronda</button>}
+          </section>}
+          {phase === "podium" && <section className="card podium-card">
+            <div className="podium-confetti" aria-hidden="true">{Array.from({ length: 14 }, (_, index) => <span key={index} className={`podium-spark podium-spark-${index + 1}`} />)}</div>
+            <span className="step-label">RESULTADO FINAL · {roundCount} RONDAS</span>
+            <h1 className="podium-title">¡Estos son los<br /><em>ganadores!</em></h1>
+            <div className="podium-mascot-wrap"><Image src="/personaje-paraya.png" alt="Personaje ParaYA celebrando a los ganadores" width={700} height={923} priority className="podium-mascot" /></div>
+            <div className="podium-stage" aria-label="Podio de puntajes acumulados">
+              {[1, 0, 2].map((rank) => {
+                const winner = totals[rank];
+                return <div className={`podium-place podium-place-${rank + 1}`} key={rank}>
+                  <div className="podium-column">
+                    <span className="podium-medal">{rank + 1}° Puesto</span>
+                    {winner ? <><strong className="podium-winner-name">{winner.name || "Jugador"}</strong><span className="podium-score">{winner.score}<small> pts</small></span></> : <><strong className="podium-winner-name podium-empty">Sin jugador</strong><span className="podium-score">—</span></>}
+                  </div>
+                </div>;
+              })}
+            </div>
+            {isHost ? <button className="primary-button podium-new-game" onClick={() => { setPhase("lobby"); setRounds([]); setRoundNumber(1); setSeconds(duration); }}>Nueva partida</button> : <p className="privacy-note">Esperando a que el anfitrión prepare otra partida.</p>}
+          </section>}
         </>}
       </section>
-      <aside className="side-column"><section className="side-card side-how"><span className="side-icon">✳</span><span className="step-label">¿CÓMO SE JUEGA?</span><h3>Las reglas<br />son simples.</h3><div className="how-row"><span>1</span><p>Sale una letra al azar.</p></div><div className="how-row"><span>2</span><p>Completa cada categoría.</p></div><div className="how-row"><span>3</span><p>Di STOP y validen juntos.</p></div><div className="points-box"><strong>200</strong><div><b>puntos</b><small>Si eres el único que respondió.</small></div></div><div className="points-box"><strong>100</strong><div><b>puntos</b><small>Respuesta única entre varios.</small></div></div><div className="points-box"><strong>50</strong><div><b>puntos</b><small>Respuesta duplicada aprobada.</small></div></div></section><section className="side-card side-note"><div className="note-icon">☼</div><div><strong>Un espacio seguro<br />para jugar bonito.</strong><p>Las respuestas se revisan entre todos y el anfitrión cuida que las reglas sean justas.</p></div></section><div className="footer-links"><span>Hecho para jugar juntos.</span><a href="#">Ayuda</a><a href="#">Privacidad</a></div></aside>
-    </div>{toast && <div role="status" className="toast">{toast}</div>}
+      <aside className="side-column"><section className="side-card side-how"><span className="step-label">¿CÓMO SE JUEGA?</span><h3>Las reglas<br />son simples.</h3><div className="how-row"><span>1</span><p>Sale una letra al azar.</p></div><div className="how-row"><span>2</span><p>Completa cada categoría.</p></div><div className="how-row"><span>3</span><p>Di STOP y validen juntos.</p></div><div className="points-box"><strong>200</strong><div><b>puntos</b><small>Si eres el único que respondió.</small></div></div><div className="points-box"><strong>100</strong><div><b>puntos</b><small>Respuesta única entre varios.</small></div></div><div className="points-box"><strong>50</strong><div><b>puntos</b><small>Respuesta duplicada aprobada.</small></div></div></section><section className="side-card side-note"><div><strong>Un espacio seguro<br />para jugar bonito.</strong><p>Las respuestas se revisan entre todos y el anfitrión cuida que las reglas sean justas.</p><small className="room-capacity-note">Máximo 20 jugadores por sala.</small></div></section><div className="footer-links"><span>Hecho para jugar juntos.</span><a href="#">Ayuda</a><a href="#">Privacidad</a></div></aside>
+    </div>
+    {phase === "spinning" && <div className="spin-overlay" role="dialog" aria-modal="true" aria-labelledby="spin-title">
+      <div className="spin-panel">
+        <span className="spin-kicker">SORTEO DE LETRA</span>
+        <h2 id="spin-title">¡Prepárate!</h2>
+        <p>La siguiente letra está por salir.</p>
+        <div className={`spin-stage${spinSettled ? " spin-stage-settled" : ""}`} aria-hidden="true">
+          {Array.from({ length: 8 }, (_, index) => <span key={index} className={`spin-star spin-star-${index + 1}`} />)}
+          <div className={`spin-window${spinSettled ? " spin-window-settled" : ""}`}>
+            <div className="spin-track" style={{ transform: spinInMotion ? `translateY(-${(spinningLetters.length - 1) * 110}px)` : "translateY(0)" }}>
+              {spinningLetters.map((letter, index) => <div className={`spin-letter${index === spinningLetters.length - 1 ? " spin-letter-final" : ""}`} key={`${letter}-${index}`}>{letter}</div>)}
+            </div>
+          </div>
+          <Image src="/personaje-paraya.png" alt="" width={700} height={923} className="spin-mascot" />
+        </div>
+      </div>
+    </div>}
+    {phase === "stop-reveal" && <div className="stop-reveal-overlay" role="dialog" aria-modal="true" aria-labelledby="stop-reveal-title">
+      <div className="stop-reveal-content">
+        <Image src="/personaje-paraya.png" alt="Personaje ParaYA anunciando el cierre de la ronda" width={700} height={923} priority className="stop-reveal-mascot" />
+        <h2 id="stop-reveal-title">¡STOP!</h2>
+        <p>Las respuestas quedaron bloqueadas.</p>
+      </div>
+    </div>}
+    {shareDialogOpen && activeRoom && <div className="share-dialog-overlay" role="dialog" aria-modal="true" aria-labelledby="share-dialog-title" onClick={() => setShareDialogOpen(false)}>
+      <section className="share-dialog" onClick={(event) => event.stopPropagation()}>
+        <button className="share-dialog-close" aria-label="Cerrar ventana de invitación" onClick={() => setShareDialogOpen(false)}>×</button>
+        <Image src="/personaje-paraya.png" alt="Personaje ParaYA invitando a jugar" width={700} height={923} className="share-dialog-mascot" />
+        <span className="step-label">INVITA A TUS AMIGOS</span>
+        <h2 id="share-dialog-title">Sala {activeRoom.pin}</h2>
+        <div className="share-qr-frame"><QRCodeSVG value={shareLink} size={208} level="M" includeMargin bgColor="#ffffff" fgColor="#38204f" /></div>
+        <p className="share-dialog-prompt">Escanea el código o comparte este enlace:</p>
+        <div className="share-link-box" title={shareLink}>{shareLink}</div>
+        <div className="share-dialog-actions"><button className="share-action-button share-action-primary" onClick={() => void shareInviteLink()}><span aria-hidden="true">↗</span> Compartir</button><button className="share-action-button" onClick={() => void copyInviteLink()}>{inviteCopied ? "¡Enlace copiado!" : "Copiar enlace"}</button></div>
+        <p className="share-dialog-pin">PIN de la sala: <strong>{activeRoom.pin}</strong></p>
+      </section>
+    </div>}
+    {invitePromptOpen && <div className="invite-notice-overlay" role="dialog" aria-modal="true" aria-labelledby="invite-notice-title" onClick={() => setInvitePromptOpen(false)}>
+      <section className="invite-notice-card" onClick={(event) => event.stopPropagation()}>
+        <Image src="/personaje-paraya.png" alt="Personaje ParaYA" width={700} height={923} className="invite-notice-mascot" />
+        <div className="invite-notice-copy"><span className="step-label">¡CASI LISTOS!</span><h2 id="invite-notice-title">Falta alguien en la sala</h2><p>Invita al menos a otra persona para comenzar la partida.</p><button className="primary-button" autoFocus onClick={() => setInvitePromptOpen(false)}>Entendido</button></div>
+      </section>
+    </div>}
+    {phase === "lobby" && activeRoom && !isHost && !guestWaitingDismissed && <div className="invite-notice-overlay guest-waiting-overlay" role="dialog" aria-modal="true" aria-labelledby="guest-waiting-title">
+      <section className="invite-notice-card" aria-live="polite">
+        <Image src="/personaje-paraya.png" alt="Personaje ParaYA" width={700} height={923} className="invite-notice-mascot" />
+        <div className="invite-notice-copy"><span className="step-label">SALA {activeRoom.pin}</span><h2 id="guest-waiting-title">¡Ya estás en la sala!</h2><p>Esperando que el anfitrión inicie la partida.</p><button className="primary-button" autoFocus onClick={() => setGuestWaitingDismissed(true)}>Entendido</button></div>
+      </section>
+    </div>}
+    {roomCancelledNotice && <div className="invite-notice-overlay" role="alertdialog" aria-modal="true" aria-labelledby="room-cancelled-title">
+      <section className="invite-notice-card">
+        <Image src="/personaje-paraya.png" alt="Personaje ParaYA" width={700} height={923} className="invite-notice-mascot" />
+        <div className="invite-notice-copy"><span className="step-label">SALA CANCELADA</span><h2 id="room-cancelled-title">El anfitrión canceló la sala</h2><p>La partida se cerró. En unos segundos volverás al inicio.</p><button className="primary-button" autoFocus onClick={() => void returnHomeAfterCancellation()}>Ir al inicio</button></div>
+      </section>
+    </div>}
+    {toast && <div role="status" className="toast">{toast}</div>}
   </main>;
 }
