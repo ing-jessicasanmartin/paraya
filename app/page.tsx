@@ -290,24 +290,26 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    if (!supabase || !activeRoom || !playerId) return;
-    const channel = supabase.channel(`paraya-room-${activeRoom.id}`)
+    const client = supabase;
+    if (!client || !activeRoom || !playerId) return;
+    const channel = client.channel(`paraya-room-${activeRoom.id}`)
       .on("postgres_changes", { event: "UPDATE", schema: "public", table: "game_rooms", filter: `id=eq.${activeRoom.id}` }, () => void loadRoom(activeRoom.id, playerId))
       .on("postgres_changes", { event: "*", schema: "public", table: "game_players", filter: `room_id=eq.${activeRoom.id}` }, async () => {
-        const { data } = await supabase.from("game_players").select("id,user_id,display_name,is_host").eq("room_id", activeRoom.id).order("joined_at");
+        const { data } = await client.from("game_players").select("id,user_id,display_name,is_host").eq("room_id", activeRoom.id).order("joined_at");
         if (data) setPlayers(data.map((item) => ({ id: item.id, userId: item.user_id, name: item.display_name, isHost: item.is_host })));
       })
       .subscribe();
-    return () => { void supabase.removeChannel(channel); };
+    return () => { void client.removeChannel(channel); };
   }, [activeRoom?.id, playerId]);
 
   useEffect(() => {
-    if (!supabase || !activeRoom || !isHost || phase === "entry") return;
+    const client = supabase;
+    if (!client || !activeRoom || !isHost || phase === "entry") return;
     const serialized = JSON.stringify(sharedGameState);
     if (serialized === persistedState.current) return;
     const timer = window.setTimeout(async () => {
       persistedState.current = serialized;
-      const { error } = await supabase.rpc("update_game_room", { p_room_id: activeRoom.id, p_game_state: sharedGameState, p_room_name: roomName });
+      const { error } = await client.rpc("update_game_room", { p_room_id: activeRoom.id, p_game_state: sharedGameState, p_room_name: roomName });
       if (error) message(error.message);
     }, 180);
     return () => window.clearTimeout(timer);
@@ -427,13 +429,14 @@ export default function Home() {
   function updateAnswer(answerPlayerId: string, categoryId: string, value: string) {
     const answer = value.slice(0, 60);
     setRounds((all) => all.map((round, i) => i === all.length - 1 ? { ...round, answers: { ...round.answers, [answerPlayerId]: { ...round.answers[answerPlayerId], [categoryId]: answer } } } : round));
-    if (!supabase || !activeRoom || playerId !== answerPlayerId) return;
+    const client = supabase;
+    if (!client || !activeRoom || playerId !== answerPlayerId) return;
     const timerKey = `${answerPlayerId}:${categoryId}`;
     const previousTimer = answerTimers.current.get(timerKey);
     if (previousTimer) window.clearTimeout(previousTimer);
     const timer = window.setTimeout(async () => {
       answerTimers.current.delete(timerKey);
-      const { error } = await supabase.rpc("save_game_answer", { p_room_id: activeRoom.id, p_round_number: roundNumber, p_player_id: answerPlayerId, p_category_id: categoryId, p_answer: answer });
+      const { error } = await client.rpc("save_game_answer", { p_room_id: activeRoom.id, p_round_number: roundNumber, p_player_id: answerPlayerId, p_category_id: categoryId, p_answer: answer });
       if (error) message(error.message);
     }, 250);
     answerTimers.current.set(timerKey, timer);
@@ -442,7 +445,8 @@ export default function Home() {
     setPhase((p) => p === "playing" ? "stop-reveal" : p);
   }
   async function stopRound() {
-    if (!supabase || !activeRoom || phase !== "playing" || stoppingRound) return;
+    const client = supabase;
+    if (!client || !activeRoom || phase !== "playing" || stoppingRound) return;
     setStoppingRound(true);
     try {
       for (const category of activeCategories) {
@@ -451,7 +455,7 @@ export default function Home() {
         if (timer) window.clearTimeout(timer);
         answerTimers.current.delete(timerKey);
       }
-      const saves = await Promise.all(activeCategories.map((category) => supabase.rpc("save_game_answer", {
+      const saves = await Promise.all(activeCategories.map((category) => client.rpc("save_game_answer", {
         p_room_id: activeRoom.id,
         p_round_number: roundNumber,
         p_player_id: playerId,
@@ -460,7 +464,7 @@ export default function Home() {
       })));
       const failedSave = saves.find((result) => result.error)?.error;
       if (failedSave) throw failedSave;
-      const { error } = await supabase.rpc("stop_game_round", { p_room_id: activeRoom.id });
+      const { error } = await client.rpc("stop_game_round", { p_room_id: activeRoom.id });
       if (error && !error.message.includes("ya está detenida")) throw error;
       closeRound();
     } catch (error) {
@@ -470,12 +474,13 @@ export default function Home() {
     }
   }
   async function openReview() {
-    if (!supabase || !activeRoom || !isHost || phase !== "stop-reveal") return;
+    const client = supabase;
+    if (!client || !activeRoom || !isHost || phase !== "stop-reveal") return;
     const reviewState = { ...sharedGameState, phase: "review" };
-    const { error: updateError } = await supabase.rpc("update_game_room", { p_room_id: activeRoom.id, p_game_state: reviewState, p_room_name: roomName });
+    const { error: updateError } = await client.rpc("update_game_room", { p_room_id: activeRoom.id, p_game_state: reviewState, p_room_name: roomName });
     if (updateError) { message(updateError.message); return; }
     setPhase("review");
-    const { data, error } = await supabase.from("game_answers").select("round_number,player_id,category_id,answer,decision").eq("room_id", activeRoom.id).eq("round_number", roundNumber);
+    const { data, error } = await client.from("game_answers").select("round_number,player_id,category_id,answer,decision").eq("room_id", activeRoom.id).eq("round_number", roundNumber);
     if (error) { message(error.message); return; }
     const withAnswers = { ...(currentRound ?? { letter: "", answers: {}, decisions: {} }), answers: {} as Record<string, Record<string, string>>, decisions: {} as Record<string, AnswerState> };
     for (const row of data ?? []) {
@@ -484,7 +489,7 @@ export default function Home() {
       withAnswers.decisions[`${row.player_id}:${row.category_id}`] = row.decision as AnswerState;
     }
     const reviewed = prepareReviewRound(withAnswers, players, activeCategories);
-    await Promise.all(players.flatMap((player) => activeCategories.map((category) => supabase.rpc("set_game_answer_decision", {
+    await Promise.all(players.flatMap((player) => activeCategories.map((category) => client.rpc("set_game_answer_decision", {
       p_room_id: activeRoom.id,
       p_round_number: roundNumber,
       p_player_id: player.id,
