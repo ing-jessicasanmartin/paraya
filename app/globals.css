@@ -188,6 +188,10 @@ button { cursor: pointer; }
 .review-answer.vetoed { background: #f0f1f1; color: #929b99; }
 .review-answer.duplicate { background: #fff2df; color: #a36c24; }
 .review-answer > div:first-child { display: grid; gap: 3px; }
+.review-answer-content { flex: 1; min-width: 0; }
+.review-answer-input { display: block; width: 100%; min-width: 0; padding: 0; border: 0; border-radius: 3px; outline: 0; background: transparent; color: inherit; font: inherit; font-size: 11px; font-weight: 700; }
+.review-answer-input::placeholder { color: currentColor; opacity: .7; }
+.review-answer-input:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
 .review-answer strong { font-size: 11px; }
 .review-answer small { font-size: 9px; opacity: .75; }
 .decision-buttons { display: flex; gap: 4px; }

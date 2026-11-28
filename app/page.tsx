@@ -54,6 +54,27 @@ function prepareReviewRound(round: Round, players: Player[], categories: Categor
   return { ...round, decisions };
 }
 
+function updateReviewAnswer(round: Round, players: Player[], playerId: string, categoryId: string, value: string): Round {
+  const answers = { ...round.answers, [playerId]: { ...round.answers[playerId], [categoryId]: value.slice(0, 60) } };
+  const counts = new Map<string, number>();
+  for (const player of players) {
+    const answer = answers[player.id]?.[categoryId]?.trim() ?? "";
+    if (answer) {
+      const normalized = normalize(answer);
+      counts.set(normalized, (counts.get(normalized) ?? 0) + 1);
+    }
+  }
+  const decisions = { ...round.decisions };
+  for (const player of players) {
+    const key = `${player.id}:${categoryId}`;
+    const answer = answers[player.id]?.[categoryId]?.trim() ?? "";
+    if (!answer) decisions[key] = "vetoed";
+    else if (player.id === playerId) decisions[key] = (counts.get(normalize(answer)) ?? 0) > 1 ? "duplicate" : "approved";
+    else if (decisions[key] !== "vetoed") decisions[key] = (counts.get(normalize(answer)) ?? 0) > 1 ? "duplicate" : decisions[key] === "duplicate" ? "approved" : decisions[key] ?? "approved";
+  }
+  return { ...round, answers, decisions };
+}
+
 export default function Home() {
   const [phase, setPhase] = useState<Phase>("entry");
   const [roomName, setRoomName] = useState("La sala de los amigos");
@@ -95,6 +116,9 @@ export default function Home() {
   const [spinSettled, setSpinSettled] = useState(false);
   const persistedState = useRef("");
   const answerTimers = useRef(new Map<string, number>());
+  const reviewWrites = useRef(new Set<Promise<boolean>>());
+  const reviewWriteQueue = useRef<Promise<boolean>>(Promise.resolve(true));
+  const reviewWriteFailures = useRef(new Set<string>());
   const activeCategories = useMemo(() => [...DEFAULTS, ...SUGGESTIONS, ...customCategories].filter((c) => selectedCategories.includes(c.id)), [selectedCategories, customCategories]);
   const currentRound = rounds[rounds.length - 1];
   const sharedGameState = useMemo(() => ({
@@ -165,7 +189,8 @@ export default function Home() {
       if (!round) continue;
       round.answers[answer.player_id] ??= {};
       round.answers[answer.player_id][answer.category_id] = answer.answer;
-      round.decisions[`${answer.player_id}:${answer.category_id}`] = answer.decision as AnswerState;
+      const decisionKey = `${answer.player_id}:${answer.category_id}`;
+      if (!Object.prototype.hasOwnProperty.call(round.decisions, decisionKey)) round.decisions[decisionKey] = answer.decision as AnswerState;
     }
 
     const nextSelected = Array.isArray(remote.selectedCategories) ? remote.selectedCategories as string[] : DEFAULTS.map((category) => category.id);
@@ -306,6 +331,9 @@ export default function Home() {
         if (data) setPlayers(data.map((item) => ({ id: item.id, userId: item.user_id, name: item.display_name, isHost: item.is_host })));
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "game_answers", filter: `room_id=eq.${activeRoom.id}` }, async () => {
+        // No aplicar actualizaciones remotas de respuestas mientras alguien escribe: una respuesta anterior
+        // que llegue tarde podría reemplazar el texto más reciente que sigue en el campo local.
+        if (phase !== "review") return;
         const { data } = await client.from("game_answers").select("player_id,category_id,answer,decision").eq("room_id", activeRoom.id).eq("round_number", roundNumber);
         if (!data) return;
         setRounds((all) => all.map((round, index) => {
@@ -315,14 +343,15 @@ export default function Home() {
           for (const row of data) {
             answers[row.player_id] ??= {};
             answers[row.player_id][row.category_id] = row.answer;
-            decisions[`${row.player_id}:${row.category_id}`] = row.decision as AnswerState;
+            const decisionKey = `${row.player_id}:${row.category_id}`;
+            if (!Object.prototype.hasOwnProperty.call(decisions, decisionKey)) decisions[decisionKey] = row.decision as AnswerState;
           }
           return { ...round, answers: { ...round.answers, ...answers }, decisions };
         }));
       })
       .subscribe();
     return () => { void client.removeChannel(channel); };
-  }, [activeRoom?.id, playerId, roundNumber]);
+  }, [activeRoom?.id, playerId, phase, roundNumber]);
 
   useEffect(() => {
     window.scrollTo(0, 0);
@@ -474,8 +503,11 @@ export default function Home() {
   function startGame() {
     if (!isHost) return;
     if (players.length < 2) { setInvitePromptOpen(true); return; }
+    if (players.length > 20) { message("La sala admite un máximo de 20 jugadores."); return; }
+    if (roundCount < 2 || roundCount > 10) { message("El número de rondas debe estar entre 2 y 10."); return; }
     if (!activeCategories.length) { message("Activa al menos una categoría."); return; }
     if (!letters.length) { message("Selecciona al menos una letra."); return; }
+    if (mode === "automatic" && (duration < 30 || duration > 300)) { message("El cronómetro debe estar entre 30 y 300 segundos."); return; }
     spinForRound("new");
   }
   function updateAnswer(answerPlayerId: string, categoryId: string, value: string) {
@@ -541,13 +573,6 @@ export default function Home() {
       withAnswers.decisions[`${row.player_id}:${row.category_id}`] = row.decision as AnswerState;
     }
     const reviewed = prepareReviewRound(withAnswers, players, activeCategories);
-    await Promise.all(players.flatMap((player) => activeCategories.map((category) => client.rpc("set_game_answer_decision", {
-      p_room_id: activeRoom.id,
-      p_round_number: roundNumber,
-      p_player_id: player.id,
-      p_category_id: category.id,
-      p_decision: reviewed.decisions[`${player.id}:${category.id}`],
-    }))));
     setRounds((all) => all.map((round, index) => index === all.length - 1 ? reviewed : round));
   }
   function endGame() {
@@ -558,9 +583,60 @@ export default function Home() {
     setSpinInMotion(false);
     setPhase("lobby");
   }
+  function trackReviewWrite(key: string, write: () => Promise<boolean>) {
+    const pending = reviewWriteQueue.current.then(write, write).catch((error: unknown) => {
+      message(error instanceof Error ? error.message : "No se pudo guardar la revisión.");
+      return false;
+    }).then((saved) => {
+      if (saved) reviewWriteFailures.current.delete(key);
+      else reviewWriteFailures.current.add(key);
+      return saved;
+    });
+    reviewWriteQueue.current = pending;
+    const tracked = pending;
+    reviewWrites.current.add(tracked);
+    void tracked.finally(() => reviewWrites.current.delete(tracked));
+  }
   function setDecision(decidedPlayerId: string, categoryId: string, decision: AnswerState) {
     setRounds((all) => all.map((round, i) => i === all.length - 1 ? { ...round, decisions: { ...round.decisions, [`${decidedPlayerId}:${categoryId}`]: decision } } : round));
-    if (supabase && activeRoom && isHost) void supabase.rpc("set_game_answer_decision", { p_room_id: activeRoom.id, p_round_number: roundNumber, p_player_id: decidedPlayerId, p_category_id: categoryId, p_decision: decision });
+    const client = supabase;
+    const room = activeRoom;
+    if (client && room && isHost) trackReviewWrite(`decision:${decidedPlayerId}:${categoryId}`, async () => {
+      const { error } = await client.rpc("set_game_answer_decision", { p_room_id: room.id, p_round_number: roundNumber, p_player_id: decidedPlayerId, p_category_id: categoryId, p_decision: decision });
+      if (error) message(error.message);
+      return !error;
+    });
+  }
+  function editReviewAnswer(answerPlayerId: string, categoryId: string, value: string) {
+    if (!isHost) return;
+    setRounds((all) => all.map((round, index) => index === all.length - 1 ? updateReviewAnswer(round, players, answerPlayerId, categoryId, value) : round));
+  }
+  async function saveReviewAnswer(answerPlayerId: string, categoryId: string, value: string) {
+    const client = supabase;
+    const round = rounds[rounds.length - 1];
+    if (!client || !activeRoom || !isHost || !round) return false;
+    const answer = value.trim().slice(0, 60);
+    const reviewed = updateReviewAnswer(round, players, answerPlayerId, categoryId, answer);
+    setRounds((all) => all.map((item, index) => index === all.length - 1 ? reviewed : item));
+    const changedDecision = reviewed.decisions[`${answerPlayerId}:${categoryId}`] ?? "vetoed";
+    const { error } = await client.rpc("host_edit_game_answer", {
+      p_room_id: activeRoom.id,
+      p_round_number: roundNumber,
+      p_player_id: answerPlayerId,
+      p_category_id: categoryId,
+      p_answer: answer,
+      p_decision: changedDecision,
+    });
+    if (error) { message(error.message); return false; }
+    return true;
+  }
+  async function finishReview() {
+    const results = await Promise.all([...reviewWrites.current]);
+    if (results.some((saved) => !saved) || reviewWriteFailures.current.size > 0) {
+      message("Hay cambios sin guardar. Inténtalo de nuevo antes de terminar la revisión.");
+      return;
+    }
+    setPhase("results");
   }
   function scoreFor(playerId: string, round: Round) {
     return activeCategories.reduce((sum, cat) => {
@@ -622,20 +698,20 @@ export default function Home() {
               <div><span className="step-label">VALIDACIÓN</span><h2>{isHost ? "Revisa cada respuesta" : "Respuestas de la ronda"}</h2></div>
               <div className="review-visual"><Image src="/personaje-paraya.png" alt="Personaje ParaYA acompañando la revisión" width={700} height={923} priority className="review-mascot" /><span className="host-pill">{isHost ? "SOLO ANFITRIÓN" : "EN REVISIÓN"}</span></div>
             </div>
-            <p className="hint">{isHost ? "Aprueba, veta o marca como duplicada cada respuesta. Las tildes y la Ñ se conservan al comparar." : "El anfitrión está revisando las respuestas. Los puntajes aparecerán cuando termine."}</p>
+            <p className="hint">{isHost ? "Puedes corregir cada respuesta escribiendo en su campo y luego aprobarla, vetarla o marcarla como duplicada." : "El anfitrión está revisando las respuestas. Los puntajes aparecerán cuando termine."}</p>
             {activeCategories.map((cat) => <div className="review-category" key={cat.id}>
               <h3>{cat.name}</h3>
               {players.map((p) => {
                 const value = currentRound?.answers[p.id]?.[cat.id] ?? "";
-                const decision = currentRound?.decisions[`${p.id}:${cat.id}`] ?? "approved";
+                const decision = value.trim() ? currentRound?.decisions[`${p.id}:${cat.id}`] ?? "approved" : "vetoed";
                 const status = decision === "duplicate" ? "Duplicada" : decision === "vetoed" ? "Vetada" : "Aprobada";
                 return <div className={`review-answer ${decision}`} key={p.id}>
-                  <div><strong>{value || "Sin respuesta"}</strong><small>{p.name} · {status}</small></div>
+                  <div className="review-answer-content">{isHost ? <input className="review-answer-input" aria-label={`Editar respuesta de ${p.name} en ${cat.name}`} value={value} placeholder="Sin respuesta" maxLength={60} onChange={(event) => editReviewAnswer(p.id, cat.id, event.target.value)} onBlur={(event) => { const editedValue = event.target.value; trackReviewWrite(`answer:${p.id}:${cat.id}`, () => saveReviewAnswer(p.id, cat.id, editedValue)); }} /> : <strong>{value.trim() || "Sin respuesta"}</strong>}<small>{p.name} · {status}</small></div>
                   {isHost && value && <div className="decision-buttons"><button title="Aprobar" onClick={() => setDecision(p.id, cat.id, "approved")}>✓</button><button title="Marcar duplicada" onClick={() => setDecision(p.id, cat.id, "duplicate")}>≋</button><button title="Vetar" onClick={() => setDecision(p.id, cat.id, "vetoed")}>×</button></div>}
                 </div>;
               })}
             </div>)}
-            {isHost ? <button className="primary-button" onClick={() => setPhase("results")}>Terminar revisión <span>→</span></button> : <p className="privacy-note review-waiting-note">Esperando a que el anfitrión termine la revisión.</p>}
+            {isHost ? <button className="primary-button" onClick={() => void finishReview()}>Terminar revisión <span>→</span></button> : <p className="privacy-note review-waiting-note">Esperando a que el anfitrión termine la revisión.</p>}
           </section>}
           {phase === "results" && <section className="card results-card">
             <div className="results-heading">
