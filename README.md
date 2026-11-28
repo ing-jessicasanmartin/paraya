@@ -40,10 +40,6 @@ La puntuación premia las respuestas válidas: 200 puntos si nadie más respondi
 - **qrcode.react** genera los códigos QR de invitación.
 - Los estilos, el diseño adaptable y las animaciones están hechos con CSS.
 
-## Cambios de base de datos
-
-El esquema inicial se encuentra en `supabase/schema.sql`. Los cambios posteriores están en `supabase/migrations/` y deben aplicarse en Supabase SQL Editor, siguiendo el orden de fecha. Esto mantiene la base de datos alineada con las funciones disponibles en la aplicación.
-
 ## Estructura del repositorio
 
 - `app/page.tsx`: flujo de salas, pantallas y lógica de la partida.
