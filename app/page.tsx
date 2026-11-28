@@ -116,6 +116,7 @@ export default function Home() {
   const [spinSettled, setSpinSettled] = useState(false);
   const persistedState = useRef("");
   const answerTimers = useRef(new Map<string, number>());
+  const leavingRoom = useRef(false);
   const reviewWrites = useRef(new Set<Promise<boolean>>());
   const reviewWriteQueue = useRef<Promise<boolean>>(Promise.resolve(true));
   const reviewWriteFailures = useRef(new Set<string>());
@@ -139,6 +140,7 @@ export default function Home() {
 
   async function loadRoom(roomId: string, currentPlayerId: string) {
     if (!supabase) return;
+    leavingRoom.current = false;
     const [{ data: roomData, error: roomError }, { data: playerRows, error: playersError }] = await Promise.all([
       supabase.from("game_rooms").select("*").eq("id", roomId).single(),
       supabase.from("game_players").select("id,user_id,display_name,is_host").eq("room_id", roomId).order("joined_at"),
@@ -272,9 +274,24 @@ export default function Home() {
   }
 
   async function leaveRoom() {
+    const client = supabase;
+    const room = activeRoom;
+    if (room && !client) { message("No hay conexión para registrar tu salida. Inténtalo de nuevo."); return; }
+    leavingRoom.current = true;
+    if (client && room) {
+      try {
+        const { error } = await client.rpc("leave_game_room", { p_room_id: room.id });
+        if (error) { leavingRoom.current = false; message(error.message); return; }
+      } catch (error) {
+        leavingRoom.current = false;
+        message(error instanceof Error ? error.message : "No se pudo registrar tu salida de la sala.");
+        return;
+      }
+    }
     window.localStorage.removeItem("paraya-room-session");
     setActiveRoom(null);
     setPlayerId("");
+    setIsHost(false);
     setPlayers([]);
     setRounds([]);
     setGuestWaitingDismissed(false);
@@ -298,9 +315,10 @@ export default function Home() {
   async function cancelRoom() {
     if (!supabase || !activeRoom || !isHost || phase !== "lobby" || cancelBusy) return;
     setCancelBusy(true);
+    leavingRoom.current = true;
     const { error } = await supabase.rpc("cancel_game_room", { p_room_id: activeRoom.id });
     setCancelBusy(false);
-    if (error) { message(error.message); return; }
+    if (error) { leavingRoom.current = false; message(error.message); return; }
     await leaveRoom();
     setConnectionError("");
     message("Sala cancelada.");
@@ -325,10 +343,15 @@ export default function Home() {
     const client = supabase;
     if (!client || !activeRoom || !playerId) return;
     const channel = client.channel(`paraya-room-${activeRoom.id}`)
-      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "game_rooms", filter: `id=eq.${activeRoom.id}` }, () => void loadRoom(activeRoom.id, playerId))
+      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "game_rooms", filter: `id=eq.${activeRoom.id}` }, () => { if (!leavingRoom.current) void loadRoom(activeRoom.id, playerId); })
       .on("postgres_changes", { event: "*", schema: "public", table: "game_players", filter: `room_id=eq.${activeRoom.id}` }, async () => {
         const { data } = await client.from("game_players").select("id,user_id,display_name,is_host").eq("room_id", activeRoom.id).order("joined_at");
-        if (data) setPlayers(data.map((item) => ({ id: item.id, userId: item.user_id, name: item.display_name, isHost: item.is_host })));
+        if (data && !leavingRoom.current) {
+          const roster = data.map((item) => ({ id: item.id, userId: item.user_id, name: item.display_name, isHost: item.is_host }));
+          setPlayers(roster);
+          const self = roster.find((item) => item.id === playerId);
+          if (self) setIsHost(self.isHost);
+        }
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "game_answers", filter: `room_id=eq.${activeRoom.id}` }, async () => {
         // No aplicar actualizaciones remotas de respuestas mientras alguien escribe: una respuesta anterior
