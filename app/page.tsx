@@ -105,6 +105,7 @@ export default function Home() {
   const [guestWaitingDismissed, setGuestWaitingDismissed] = useState(false);
   const [roomCancelledNotice, setRoomCancelledNotice] = useState(false);
   const [infoDialog, setInfoDialog] = useState<"help" | "privacy" | null>(null);
+  const [stopIncompleteNotice, setStopIncompleteNotice] = useState(false);
   const [shareDialogOpen, setShareDialogOpen] = useState(false);
   const [shareLink, setShareLink] = useState("");
   const [inviteCopied, setInviteCopied] = useState(false);
@@ -464,7 +465,7 @@ export default function Home() {
   useEffect(() => {
     if (phase !== "playing" || mode !== "automatic") return;
     if (seconds <= 0) {
-      if (isHost) void stopRound();
+      if (isHost) void stopRound(true);
       return;
     }
     const timer = window.setTimeout(() => setSeconds(seconds - 1), 1000);
@@ -557,7 +558,12 @@ export default function Home() {
   function closeRound() {
     setPhase((p) => p === "playing" ? "stop-reveal" : p);
   }
-  async function stopRound() {
+  async function stopRound(fromTimer = false) {
+    const unansweredCategories = activeCategories.filter((category) => !(currentRound?.answers[playerId]?.[category.id] ?? "").trim());
+    if (!fromTimer && unansweredCategories.length > 0) {
+      setStopIncompleteNotice(true);
+      return;
+    }
     const client = supabase;
     if (!client || !activeRoom || phase !== "playing" || stoppingRound) return;
     setStoppingRound(true);
@@ -720,7 +726,7 @@ export default function Home() {
             </div>
             <p className="hint">Escribe una respuesta por categoría que empiece con <b>{currentRound?.letter}</b>.</p>
             <div className="answer-list">{activeCategories.map((cat, i) => <label className="answer-row" key={cat.id}><span className="answer-index">{String(i + 1).padStart(2, "0")}</span><span className="answer-name">{cat.name}</span><input disabled={stoppingRound} value={currentRound?.answers[playerId]?.[cat.id] ?? ""} onChange={(e) => updateAnswer(playerId, cat.id, e.target.value)} placeholder={`Una palabra con ${currentRound?.letter}...`} autoComplete="off" /></label>)}</div>
-            <button className="stop-button" onClick={stopRound} disabled={stoppingRound}>{stoppingRound ? "Guardando respuestas…" : "✋ ¡STOP!"}</button><p className="stop-hint">Cuando termines todas tus respuestas, detén la ronda.</p>
+            <button className={`stop-button${activeCategories.some((category) => !(currentRound?.answers[playerId]?.[category.id] ?? "").trim()) ? " stop-button-pending" : ""}`} onClick={() => void stopRound()} disabled={stoppingRound} aria-disabled={activeCategories.some((category) => !(currentRound?.answers[playerId]?.[category.id] ?? "").trim())} title={activeCategories.some((category) => !(currentRound?.answers[playerId]?.[category.id] ?? "").trim()) ? "Completa todas las categorías para finalizar la ronda" : undefined}>{stoppingRound ? "Guardando respuestas…" : "✋ ¡STOP!"}</button><p className="stop-hint">Cuando termines todas tus respuestas, detén la ronda.</p>
           </section>}
           {phase === "review" && <section className="card review-card">
             <div className="review-top">
@@ -819,6 +825,12 @@ export default function Home() {
         <div className="info-dialog-heading"><Image src="/personaje-paraya.png" alt="Personaje de ParaYA" width={700} height={923} className="info-dialog-mascot" /><div><span className="step-label">{infoDialog === "help" ? "GUÍA DEL JUEGO" : "TUS DATOS"}</span><h2 id="info-dialog-title">{infoDialog === "help" ? "Cómo funciona una partida" : "Privacidad"}</h2></div></div>
         {infoDialog === "help" ? <div className="info-dialog-body"><ol className="help-steps"><li>El anfitrión crea la sala y configura las rondas, las categorías, las letras y el modo de juego.</li><li>Los participantes se unen con el PIN o el enlace compartido. También pueden incorporarse mientras la partida está en curso; empiezan con cero puntos en las rondas anteriores.</li><li>Antes de cada ronda aparece una cuenta regresiva y luego se sortea una letra para todos.</li><li>Cada participante completa las categorías con palabras que empiezan con esa letra. En el modo con tiempo hay un cronómetro.</li><li>Al decir <strong>STOP</strong>, se bloquean las respuestas y el grupo las revisa. El anfitrión puede editar una respuesta y el equipo decide si se aprueba, se marca como duplicada o se veta.</li><li>Se muestran los puntos de la ronda y el acumulado. Al terminar todas las rondas aparece el podio final.</li></ol><div className="help-scoring"><strong>¿Cómo se puntúa?</strong><p>Las respuestas válidas suman 200 puntos si nadie más respondió esa categoría, 100 si la respuesta válida es distinta a la de los demás y 50 si la respuesta duplicada se aprueba.</p></div></div> : <div className="info-dialog-body privacy-copy"><p><strong>Datos que utiliza el juego:</strong> El nombre que eliges como alias y un identificador anónimo de jugador, el PIN y la actividad de la sala, tus respuestas y tus puntuaciones. ParaYA no solicita información confidencial de los jugadores.</p><p><strong>Para qué se utilizan:</strong> Crear y administrar salas, sincronizar la partida, mostrar respuestas y resultados a las personas de la misma sala y mantener el funcionamiento seguro del servicio. ParaYA no utiliza estos datos para enviar publicidad.</p><p><strong>Quién presta el servicio:</strong> ParaYA utiliza Supabase para la autenticación, la base de datos y la sincronización de las partidas, y Vercel para alojar la aplicación. Las personas que comparten una sala pueden ver los nombres, respuestas y puntuaciones que forman parte de la partida.</p><p><strong>Conservación:</strong> Los datos se conservan mientras existan los registros de la sala.</p><p><strong>Tus derechos:</strong> Puedes retirarte del juego cuando quieras.</p></div>}
         <div className="info-dialog-actions"><button className="primary-button" autoFocus onClick={() => setInfoDialog(null)}>Cerrar</button></div>
+      </section>
+    </div>}
+    {stopIncompleteNotice && <div className="invite-notice-overlay" role="alertdialog" aria-modal="true" aria-labelledby="stop-incomplete-title" onClick={(event) => { if (event.target === event.currentTarget) setStopIncompleteNotice(false); }}>
+      <section className="invite-notice-card stop-incomplete-card">
+        <Image src="/personaje-paraya.png" alt="Personaje ParaYA recordándote completar las categorías" width={700} height={923} className="invite-notice-mascot" />
+        <div className="invite-notice-copy"><span className="step-label">RONDA EN CURSO</span><h2 id="stop-incomplete-title">Aún faltan respuestas</h2><p>Para hacer ✋ ¡STOP! y finalizar la ronda, debes completar todas las categorías.</p><button className="primary-button" autoFocus onClick={() => setStopIncompleteNotice(false)}>Entendido</button></div>
       </section>
     </div>}
     {invitePromptOpen && <div className="invite-notice-overlay" role="dialog" aria-modal="true" aria-labelledby="invite-notice-title" onClick={() => setInvitePromptOpen(false)}>

@@ -184,6 +184,8 @@ button { cursor: pointer; }
 .answer-name { font-size: 11px; font-weight: 700; }
 .answer-row input { min-width: 0; height: 31px; border: 1px solid #edf0ee; border-radius: 5px; padding: 0 8px; outline: none; font-size: 11px; }
 .stop-button { width: 100%; margin-top: 17px; height: 48px; border: 0; border-radius: 9px; background: #f5a04c; color: #fff; font-size: 15px; font-weight: 800; letter-spacing: .2px; }
+.stop-button-pending { background: #d897a5; cursor: pointer; }
+.stop-button-pending:hover { background: #cc7c8e; }
 .stop-hint { text-align: center; color: #98a29f; font-size: 9px; margin: 10px 0 0; }
 .review-top { margin-bottom: 4px; }
 .review-visual { display: flex; flex: none; flex-direction: column; align-items: center; gap: 4px; }
