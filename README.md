@@ -1,75 +1,54 @@
 # ParaYA! — Juego Stop
 
-ParaYA! es una aplicación web para jugar Stop (también conocido como Basta) con amigos desde distintos dispositivos. Cada grupo juega en su propia sala privada: una persona la crea y comparte un PIN o un enlace, y los demás se unen desde el navegador. La partida y sus cambios se sincronizan en tiempo real.
+**ParaYA!** es una versión en línea del clásico juego Stop, también conocido como Basta. Reúne a tus amigos en una sala privada, elijan categorías y compitan por escribir respuestas ingeniosas antes de que termine el tiempo o alguien diga **STOP**.
 
-El proyecto busca conservar la dinámica familiar del juego y hacer más entretenidos sus momentos clave con una presentación visual propia, animaciones y el personaje de ParaYA.
+## Juega en línea
 
-## Cómo se juega
+La aplicación está publicada en Vercel y se puede abrir desde computadoras, tabletas y teléfonos:
 
-1. El anfitrión crea una sala, define su nombre y configura la partida.
-2. Los demás jugadores ingresan su nombre y el PIN de seis caracteres, o abren un enlace de invitación. Una sala admite hasta 20 jugadores.
-3. El anfitrión elige cuántas rondas jugar, las categorías, las letras disponibles y el modo manual o con cronómetro.
-4. Se sortea una letra. Cada jugador escribe una respuesta por categoría que empiece con esa letra.
-5. Al presionar **STOP**, las respuestas se bloquean. El anfitrión y los jugadores pasan a la revisión para aprobar o rechazar las respuestas.
-6. La app muestra los puntos de la ronda y el acumulado. Al completar todas las rondas, presenta automáticamente el podio final.
+**[juego-paraya.vercel.app](https://juego-paraya.vercel.app)**
 
-Las respuestas aprobadas suman puntos según su coincidencia con las de los demás: 200 si es la única respuesta válida en esa categoría, 100 si es una respuesta válida compartida de forma única entre varios y 50 si fue duplicada y aprobada.
+No necesitas instalar nada. Una persona crea una sala y comparte el PIN o el enlace de invitación; los demás ingresan su nombre y se unen desde sus dispositivos. Cada sala admite hasta 20 participantes.
 
-Las salas pueden aceptar jugadores mientras la partida sigue en curso. Quienes se incorporan después empiezan con cero puntos en las rondas anteriores. Al finalizar la partida, el podio cierra la sala para nuevos ingresos. El anfitrión también puede cancelar la sala antes de iniciar; los invitados reciben un aviso y vuelven al inicio.
+## Cómo funciona una partida
 
-## Qué incluye la aplicación
+1. El anfitrión crea la sala y configura las rondas, las categorías, las letras y el modo de juego.
+2. Los participantes se unen con el PIN o el enlace compartido. También pueden incorporarse mientras la partida está en curso; empiezan con cero puntos en las rondas anteriores.
+3. Antes de cada ronda aparece una cuenta regresiva y luego se sortea una letra para todos.
+4. Cada participante completa las categorías con palabras que empiezan con esa letra. En el modo con tiempo hay un cronómetro.
+5. Al decir **STOP**, se bloquean las respuestas y el grupo las revisa. El anfitrión puede editar una respuesta y el equipo decide si se aprueba, se marca como duplicada o se veta.
+6. Se muestran los puntos de la ronda y el acumulado. Al terminar todas las rondas aparece el podio final.
 
-- Creación de salas y acceso mediante PIN, con nombres de jugador.
-- Sincronización en vivo de la sala, sus participantes y las fases de juego.
-- Configuración de rondas, categorías personalizadas, letras disponibles y cronómetro.
-- Sorteo animado de letras, bloqueo de respuestas al presionar STOP y revisión conjunta.
-- Resultados por ronda, puntajes acumulados y podio automático con animación.
-- Invitaciones mediante enlace, código QR y herramientas para compartir.
-- Diseño adaptable a escritorio y móvil, con mensajes emergentes que incluyen al personaje de la marca.
+La puntuación premia las respuestas válidas: 200 puntos si nadie más respondió esa categoría, 100 si la respuesta válida es distinta a la de los demás y 50 si la respuesta duplicada se aprueba.
 
-## Tecnologías
+## Funciones principales
 
-- **Next.js 16**, **React 19** y **TypeScript** para la aplicación web.
-- **Supabase** para autenticación anónima, PostgreSQL, funciones RPC y sincronización en tiempo real.
-- **Row Level Security (RLS)** para limitar el acceso a los datos de cada sala y las respuestas de sus jugadores.
-- **qrcode.react** para generar códigos QR de invitación.
-- **CSS** propio para el diseño adaptable, las animaciones y los estados visuales del juego.
+- Salas privadas con PIN, enlace y código QR para invitar.
+- Sincronización de jugadores, rondas y resultados en tiempo real.
+- De 2 a 20 jugadores por sala, con opción de entrar a una partida iniciada.
+- Categorías sugeridas y personalizadas, selección de letras y cronómetro configurable.
+- Revisión colaborativa de respuestas y edición por parte del anfitrión.
+- Resultados por ronda, puntuación acumulada y podio animado.
+- Interfaz adaptable a pantallas grandes y móviles, con el personaje de ParaYA.
 
-## Ejecutar en desarrollo
+## Cómo está construido
 
-Requisitos: Node.js 20.9 o posterior y npm.
+- **Next.js, React y TypeScript** implementan la aplicación web y sus pantallas.
+- **Vercel** aloja la aplicación y publica las actualizaciones del repositorio.
+- **Supabase** proporciona PostgreSQL, autenticación anónima, funciones de servidor y sincronización Realtime.
+- **Row Level Security (RLS)** limita las operaciones de cada participante a los permisos definidos para su sala.
+- **qrcode.react** genera los códigos QR de invitación.
+- Los estilos, el diseño adaptable y las animaciones están hechos con CSS.
 
-1. Instala las dependencias desde la carpeta del proyecto:
+## Cambios de base de datos
 
-   ```powershell
-   npm install
-   ```
+El esquema inicial se encuentra en `supabase/schema.sql`. Los cambios posteriores están en `supabase/migrations/` y deben aplicarse en Supabase SQL Editor, siguiendo el orden de fecha. Esto mantiene la base de datos alineada con las funciones disponibles en la aplicación.
 
-2. Crea un archivo `.env.local` en la raíz con las variables de entorno de tu proyecto Supabase:
+## Estructura del repositorio
 
-   ```text
-   NEXT_PUBLIC_SUPABASE_URL=<URL de tu proyecto>
-   NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=<publishable key>
-   ```
-
-   No compartas ni subas `.env.local` a Git. La aplicación solo necesita la URL y la clave publicable en el navegador; no coloques claves secretas o `service_role` en estas variables.
-
-3. En Supabase, habilita **Anonymous Sign-Ins** en **Authentication → Sign In / Providers**.
-4. Ejecuta el contenido de `supabase/schema.sql` desde **SQL Editor** para crear las tablas, políticas, funciones y configuración Realtime.
-5. Si la base ya existe, aplica los scripts de `supabase/migrations` en orden de fecha.
-6. Inicia Next.js y abre [http://localhost:3001](http://localhost:3001):
-
-   ```powershell
-   npm run dev
-   ```
-
-`localhost` solo es accesible desde la computadora donde corre el servidor. Para invitar a personas desde otras redes, la aplicación debe publicarse en una dirección HTTPS y configurarse con las variables de entorno del proyecto Supabase.
-
-## Estructura del proyecto
-
-- `app/page.tsx`: pantallas, estado y flujo de la partida.
-- `app/globals.css`: estilos, diseño adaptable y animaciones.
-- `lib/supabase.ts`: creación del cliente Supabase desde variables de entorno.
-- `public/`: logo y personaje usados por la aplicación.
-- `supabase/schema.sql`: esquema inicial, políticas de acceso y funciones de sala.
-- `supabase/migrations/`: cambios incrementales para permitir ingresos durante partidas y cancelar salas.
+- `app/page.tsx`: flujo de salas, pantallas y lógica de la partida.
+- `app/globals.css`: estilos, adaptación a móviles y animaciones.
+- `lib/supabase.ts`: conexión con Supabase.
+- `public/`: logo e ilustraciones de ParaYA.
+- `supabase/schema.sql`: esquema inicial, políticas de acceso y funciones.
+- `supabase/migrations/`: actualizaciones incrementales de la base de datos.

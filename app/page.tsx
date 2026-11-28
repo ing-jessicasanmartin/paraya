@@ -273,6 +273,18 @@ export default function Home() {
     } finally { setConnectionBusy(false); }
   }
 
+  function clearRoomSession() {
+    window.localStorage.removeItem("paraya-room-session");
+    setActiveRoom(null);
+    setPlayerId("");
+    setIsHost(false);
+    setPlayers([]);
+    setRounds([]);
+    setGuestWaitingDismissed(false);
+    setRoomCancelledNotice(false);
+    setPhase("entry");
+  }
+
   async function leaveRoom() {
     const client = supabase;
     const room = activeRoom;
@@ -288,14 +300,7 @@ export default function Home() {
         return;
       }
     }
-    window.localStorage.removeItem("paraya-room-session");
-    setActiveRoom(null);
-    setPlayerId("");
-    setIsHost(false);
-    setPlayers([]);
-    setRounds([]);
-    setGuestWaitingDismissed(false);
-    setPhase("entry");
+    clearRoomSession();
   }
 
   async function returnHomeAfterCancellation() {
@@ -303,7 +308,7 @@ export default function Home() {
     setJoinPin("");
     setEntryMode("create");
     setConnectionError("");
-    await leaveRoom();
+    clearRoomSession();
   }
 
   useEffect(() => {
@@ -313,13 +318,13 @@ export default function Home() {
   }, [roomCancelledNotice]);
 
   async function cancelRoom() {
-    if (!supabase || !activeRoom || !isHost || phase !== "lobby" || cancelBusy) return;
+    if (!supabase || !activeRoom || !isHost || phase === "podium" || cancelBusy) return;
     setCancelBusy(true);
     leavingRoom.current = true;
     const { error } = await supabase.rpc("cancel_game_room", { p_room_id: activeRoom.id });
     setCancelBusy(false);
     if (error) { leavingRoom.current = false; message(error.message); return; }
-    await leaveRoom();
+    clearRoomSession();
     setConnectionError("");
     message("Sala cancelada.");
   }
@@ -673,10 +678,10 @@ export default function Home() {
   const totals = players.map((p) => ({ ...p, score: rounds.reduce((n, round) => n + scoreFor(p.id, round), 0) })).sort((a, b) => b.score - a.score);
   const roundScores = currentRound ? players.map((p) => ({ ...p, score: scoreFor(p.id, currentRound) })).sort((a, b) => b.score - a.score) : [];
   const roomPin = activeRoom?.pin ?? "";
-  const canInviteDuringGame = !!activeRoom && ["spinning", "playing", "stop-reveal", "review", "results"].includes(phase);
+  const canInviteDuringGame = !!activeRoom && ["playing", "review", "results"].includes(phase);
 
   return <main className="app-shell">
-    <header className="topbar"><a className="brand" href="#" aria-label="ParaYA — Juego Stop"><Image className="brand-logo" src="/logo-paraya.png" alt="Logo oficial de ParaYA" width={1000} height={548} priority /><span className="brand-tagline">Juego Stop</span></a><div className="top-right"><span className="online-dot" /> {activeRoom ? (isHost ? "Anfitrión" : "Jugador") : "Juego en línea"}{canInviteDuringGame && <button className="live-share-button" aria-label="Compartir invitación a la sala" title="Invitar jugadores" onClick={openShareDialog}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" /><path d="m8.7 10.7 6.6-4.4M8.7 13.3l6.6 4.4" /></svg></button>}{activeRoom && <button className="leave-room-button" onClick={() => void leaveRoom()}>Salir</button>}<button className="avatar" title={playerName || "Tu perfil"}>{playerName.slice(0, 1).toUpperCase() || "•"}</button></div></header>
+    <header className="topbar"><a className="brand" href="#" aria-label="ParaYA — Juego Stop"><Image className="brand-logo" src="/logo-paraya.png" alt="Logo oficial de ParaYA" width={1000} height={548} priority /><span className="brand-tagline">Juego Stop</span></a><div className="top-right"><span className="online-dot" /> {activeRoom ? (isHost ? "Anfitrión" : "Jugador") : "Juego en línea"}{canInviteDuringGame && <button className="live-share-button" aria-label="Compartir invitación a la sala" title="Invitar jugadores" onClick={openShareDialog}><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" /><path d="m8.7 10.7 6.6-4.4M8.7 13.3l6.6 4.4" /></svg></button>}{activeRoom && <button className="leave-room-button" onClick={() => void (isHost && phase !== "podium" ? cancelRoom() : leaveRoom())}>Salir</button>}<button className="avatar" title={playerName || "Tu perfil"}>{playerName.slice(0, 1).toUpperCase() || "•"}</button></div></header>
     <div className="layout">
       <section className="main-column">
         <div className="eyebrow">EL JUEGO DE SIEMPRE, COMO NUNCA</div>

@@ -159,8 +159,9 @@ returns void language plpgsql security definer set search_path = public as $$
 begin
   update public.game_rooms
     set game_state = jsonb_set(game_state, '{phase}', '"cancelled"'::jsonb), updated_at = now()
-    where id = p_room_id and host_user_id = auth.uid() and game_state->>'phase' = 'lobby';
-  if not found then raise exception 'Solo el anfitrión puede cancelar una sala antes de iniciar.'; end if;
+    where id = p_room_id and host_user_id = auth.uid()
+      and game_state->>'phase' not in ('podium', 'cancelled');
+  if not found then raise exception 'No puedes cancelar esta sala o ya fue cerrada.'; end if;
 end;
 $$;
 
@@ -189,6 +190,7 @@ declare
 begin
   select game_state->>'phase' into v_previous_phase from public.game_rooms where id = p_room_id and host_user_id = auth.uid() for update;
   if not found then raise exception 'Solo el anfitrión puede actualizar la partida.'; end if;
+  if v_previous_phase = 'cancelled' then raise exception 'La sala fue cancelada y ya no admite cambios.'; end if;
   if p_game_state->>'phase' = 'countdown' then
     if (select count(*) from public.game_players where room_id = p_room_id) < 2 then
       raise exception 'Invita al menos a otra persona para comenzar.';
